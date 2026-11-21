@@ -133,6 +133,12 @@ file may be read in order to show its contents."
       (cons item lst)
     (cons (car lst) (tr--insert-at (cdr lst) (1- index) item))))
 
+(defun tr--tour-file (name)
+  "Return the file `tr-save-tour' uses for the tour named NAME."
+  (expand-file-name
+   (concat (replace-regexp-in-string "[^[:alnum:]-]" "_" name) ".eld")
+   tr-tour-directory))
+
 ;;;; The frame stack
 
 (defun tr--up-one ()
@@ -295,10 +301,12 @@ use an ordinary window other than the selected one."
 Never selects a window, so it is safe to call from the minibuffer."
   (when target
     (let* ((win (tr--preview-window-get))
-           (stringp (not (consp target)))
-           (buf (if stringp (get-buffer-create " *tr-preview*") (car target))))
+           (string-target (not (consp target)))
+           (buf (if string-target
+                    (get-buffer-create " *tr-preview*")
+                  (car target))))
       (when (buffer-live-p buf)
-        (when stringp
+        (when string-target
           (with-current-buffer buf
             (unless (derived-mode-p 'special-mode) (special-mode))
             (let ((inhibit-read-only t))
@@ -310,7 +318,9 @@ Never selects a window, so it is safe to call from the minibuffer."
           (set-window-buffer win buf))
         (set-window-point
          win
-         (min (if stringp (with-current-buffer buf (point-min)) (cdr target))
+         (min (if string-target
+                  (with-current-buffer buf (point-min))
+                (cdr target))
               (with-current-buffer buf (point-max))))))))
 
 (defun tr--preview-teardown ()
@@ -342,7 +352,8 @@ visit-shaped forms.  Never evaluates the stop's body."
   (let* ((custom (plist-get stop :preview))
          (form (plist-get stop :form))
          (hit (pcase form
-                (`(tr-visit-buffer (quote ,spec)) (tr--preview-spec-target spec))
+                (`(tr-visit-buffer (quote ,spec))
+                 (tr--preview-spec-target spec))
                 (`(find-file ,(and (pred stringp) file))
                  (tr--preview-spec-target file))
                 (`(switch-to-buffer ,(and (pred stringp) name))
@@ -553,26 +564,36 @@ START comes from the prefix argument as a 1-based stop number."
 
 ;;;; Defining tours
 
-(defun tr--split-stops (args)
-  "Split ARGS into (STOPS . KEYWORDS).
-STOPS is a list of (LABEL . FORM) pairs, read until the first keyword.
-LABEL and FORM are forms; neither is evaluated here."
-  (let (stops)
-    (while (and args (not (keywordp (car args))))
-      (let ((label (pop args)))
-        (push (cons label (pop args)) stops)))
-    (cons (nreverse stops) args)))
-
 (defun tr--eager-p (form)
   "Non-nil if FORM is a bare `tr-plan-tour' call to be planned immediately."
   (and (consp form) (eq (car form) tr--plan-tour-head)))
 
+(defun tr--split-stops (args)
+  "Split ARGS into (STOPS . KEYWORDS).
+STOPS is a list of (LABEL FORM) lists, read until the first keyword.  LABEL
+and FORM are forms; neither is evaluated here.  Signals `user-error' when a
+stop is missing its label or its action form."
+  (let (stops)
+    (while (and args (not (keywordp (car args))))
+      (let ((label (pop args)))
+        (when (tr--eager-p label)
+          (user-error "Missing label before nested tour at %S" label))
+        (when (or (null args) (keywordp (car args)))
+          (user-error "Stop %S has no action form" label))
+        (push (list label (pop args)) stops)))
+    (cons (nreverse stops) args)))
+
 (defun tr--stop-form (pair)
-  "Return code building a stop plist from the (LABEL . FORM) PAIR."
+  "Return code building a stop plist from PAIR, a (LABEL FORM) list.
+PAIR must have exactly two elements.  A bare cons such as (\"L\" . (ignore))
+is rejected, because it is indistinguishable from (\"L\" ignore) and would
+silently store `ignore' rather than `(ignore)' as the action."
+  (unless (and (proper-list-p pair) (= 2 (length pair)))
+    (user-error "Malformed stop %S: expected a (LABEL FORM) list" pair))
   `(list :label ,(car pair)
-         :form ,(if (tr--eager-p (cdr pair))
-                    `(list 'quote ,(cdr pair))
-                  `(quote ,(cdr pair)))))
+         :form ,(if (tr--eager-p (cadr pair))
+                    `(list 'quote ,(cadr pair))
+                  `(quote ,(cadr pair)))))
 
 (defmacro tr-plan-tour (&rest args)
   "Register a tour built from alternating label forms and action forms.
@@ -712,12 +733,6 @@ With no INDEX the stop goes at the end."
     (pop-to-buffer (format "*tour: %s*" name))))
 
 ;;;; Persistence
-
-(defun tr--tour-file (name)
-  "Return the file `tr-save-tour' uses for the tour named NAME."
-  (expand-file-name
-   (concat (replace-regexp-in-string "[^[:alnum:]-]" "_" name) ".eld")
-   tr-tour-directory))
 
 (defun tr-write-tour (&optional tour file)
   "Write TOUR (default: the current tour) to FILE, prompting for FILE."
@@ -884,25 +899,7 @@ SPEC is a buffer, a buffer name, a file name, or (BUFFER-OR-FILE . POSITION)."
   (setq tr--edit-done nil)
   (exit-recursive-edit))
 
-(defvar tr-buffer-list-mode-map
-  (let ((map (make-sparse-keymap)))
-    (set-keymap-parent map special-mode-map)
-    (define-key map "a" #'tr-buffer-list-add-buffer)
-    (define-key map "f" #'tr-buffer-list-add-file)
-    (define-key map "d" #'tr-buffer-list-delete)
-    (define-key map "n" #'tr-buffer-list-next)
-    (define-key map "p" #'tr-buffer-list-prev)
-    (define-key map (kbd "<down>") #'tr-buffer-list-next)
-    (define-key map (kbd "<up>") #'tr-buffer-list-prev)
-    (define-key map (kbd "M-n") #'tr-buffer-list-move-down)
-    (define-key map (kbd "M-p") #'tr-buffer-list-move-up)
-    (define-key map (kbd "S-<down>") #'tr-buffer-list-move-down)
-    (define-key map (kbd "S-<up>") #'tr-buffer-list-move-up)
-    (define-key map (kbd "RET") #'tr-buffer-list-finish)
-    (define-key map (kbd "C-c C-c") #'tr-buffer-list-finish)
-    (define-key map "q" #'tr-buffer-list-abort)
-    (define-key map (kbd "C-c C-k") #'tr-buffer-list-abort)
-    map)
+(defvar tr-buffer-list-mode-map (make-sparse-keymap)
   "Keymap for `tr-buffer-list-mode'.")
 
 (define-derived-mode tr-buffer-list-mode special-mode "Tour:Buffers"
@@ -910,6 +907,26 @@ SPEC is a buffer, a buffer name, a file name, or (BUFFER-OR-FILE . POSITION)."
 
 \\{tr-buffer-list-mode-map}"
   (setq truncate-lines t))
+
+(set-keymap-parent tr-buffer-list-mode-map special-mode-map)
+
+(dolist (binding
+         '(("a" . tr-buffer-list-add-buffer)
+           ("f" . tr-buffer-list-add-file)
+           ("d" . tr-buffer-list-delete)
+           ("n" . tr-buffer-list-next)
+           ("p" . tr-buffer-list-prev)
+           ("<down>" . tr-buffer-list-next)
+           ("<up>" . tr-buffer-list-prev)
+           ("M-n" . tr-buffer-list-move-down)
+           ("M-p" . tr-buffer-list-move-up)
+           ("S-<down>" . tr-buffer-list-move-down)
+           ("S-<up>" . tr-buffer-list-move-up)
+           ("RET" . tr-buffer-list-finish)
+           ("C-c C-c" . tr-buffer-list-finish)
+           ("q" . tr-buffer-list-abort)
+           ("C-c C-k" . tr-buffer-list-abort)))
+  (define-key tr-buffer-list-mode-map (kbd (car binding)) (cdr binding)))
 
 (defun tr--buffer-list-edit (&optional initial)
   "Edit a list of buffer specs.  Return the list, or nil if aborted."

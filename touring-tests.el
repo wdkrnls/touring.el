@@ -26,6 +26,19 @@
          (tr-test-log nil))
      ,@body))
 
+(defmacro tr-test-with-stub (fn value &rest body)
+  "Evaluate BODY with FN overridden by VALUE, restoring on exit."
+  (declare (indent 2))
+  (let ((stub (make-symbol "stub")))
+    `(let ((,stub ,value))
+       (advice-add ',fn :override ,stub)
+       (unwind-protect (progn ,@body)
+         (advice-remove ',fn ,stub)))))
+
+(defun tr-test-answers (&rest values)
+  "Return a stub that pops successive answers from VALUES, one per call."
+  (lambda (&rest _) (prog1 (car values) (setq values (cdr values)))))
+
 (defun tr-test-build-nested ()
   "Register tour A with nested tour B at its second stop.
 A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
@@ -89,11 +102,63 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
         (should (tr--tour-p (cadr form)))
         (should (equal (plist-get (cadr form) :name) "Sub"))))))
 
+(ert-deftest tr-plan-tour-stores-a-tour-level-error-policy ()
+  (tr-test-with-tours
+    (tr-plan-tour "x" (ignore) :on-error 'skip :name "T")
+    (should (eq (plist-get (gethash "T" tr--tours) :on-error) 'skip))))
+
+(ert-deftest tr-plan-tour-evaluates-a-label-form-at-plan-time ()
+  (tr-test-with-tours
+    (let ((label (format "stop-%d" 1)))
+      (tr-plan-tour label (ignore) :name "T"))
+    (should (equal (plist-get (car (tr--stops "T")) :label) "stop-1"))))
+
 (ert-deftest tr-stop-builds-a-plist ()
   (let ((stop (tr-stop "Visit" (tr-visit-buffer "x") :on-error 'skip)))
     (should (equal (plist-get stop :label) "Visit"))
     (should (equal (plist-get stop :form) '(tr-visit-buffer "x")))
     (should (eq (plist-get stop :on-error) 'skip))))
+
+;;;; Splitting args into stops
+
+(ert-deftest tr-split-stops-pairs-labels-with-forms ()
+  (should (equal (tr--split-stops '("a" (foo) "b" (bar) :name "T"))
+                 '((("a" (foo)) ("b" (bar))) :name "T"))))
+
+(ert-deftest tr-split-stops-on-only-keywords ()
+  (should (equal (tr--split-stops '(:name "T")) '(nil :name "T"))))
+
+(ert-deftest tr-split-stops-errors-when-a-label-is-missing ()
+  (should-error (tr--split-stops '("a" (ignore) (tr-plan-tour "x" (ignore))
+                                  :name "A"))
+                :type 'user-error))
+
+(ert-deftest tr-split-stops-errors-when-a-form-is-missing ()
+  (should-error (tr--split-stops '("a" (ignore) "dangling" :name "A"))
+                :type 'user-error)
+  (should-error (tr--split-stops '("a")) :type 'user-error))
+
+(ert-deftest tr-eager-p-only-matches-a-bare-plan-tour ()
+  (should (tr--eager-p '(tr-plan-tour "x" (ignore))))
+  (should-not (tr--eager-p '(progn (tr-plan-tour "x" (ignore)))))
+  (should-not (tr--eager-p 'tr-plan-tour))
+  (should-not (tr--eager-p "str"))
+  (should-not (tr--eager-p nil)))
+
+(ert-deftest tr-stop-form-quotes-plain-forms ()
+  (should (equal (tr--stop-form '("L" (ignore)))
+                 '(list :label "L" :form (quote (ignore))))))
+
+(ert-deftest tr-stop-form-leaves-a-nested-plan-tour-as-data ()
+  (should (equal (tr--stop-form '("L" (tr-plan-tour "x" (ignore))))
+                 '(list :label "L"
+                        :form (list 'quote (tr-plan-tour "x" (ignore)))))))
+
+(ert-deftest tr-stop-form-rejects-a-malformed-pair ()
+  (should-error (tr--stop-form '("L")) :type 'user-error)
+  (should-error (tr--stop-form '("L" a b)) :type 'user-error)
+  (should-error (tr--stop-form nil) :type 'user-error)
+  (should-error (tr--stop-form "L") :type 'user-error))
 
 ;;;; Helpers
 
@@ -145,6 +210,32 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
     (tr-begin-tour "E")
     (tr-next-stop)
     (should (equal tr-test-log '(fine)))))
+
+(ert-deftest tr-error-policy-stop-wins-over-tour-and-option ()
+  (tr-test-with-tours
+    (let ((tr-error-policy 'abort)
+          (stop (list :label "s" :form '(ignore) :on-error 'skip)))
+      (should (eq (tr--error-policy stop) 'skip)))))
+
+(ert-deftest tr-error-policy-falls-back-to-tour-then-option ()
+  (tr-test-with-tours
+    (tr-plan-tour "x" (ignore) :on-error 'skip :name "T")
+    (tr-begin-tour "T")
+    (should (eq (tr--error-policy (list :label "s" :form '(ignore))) 'skip))))
+
+(ert-deftest tr-error-policy-falls-back-to-the-user-option ()
+  (tr-test-with-tours
+    (setq tr-error-policy 'skip)
+    (should (eq (tr--error-policy (list :label "s" :form '(ignore))) 'skip))))
+
+(ert-deftest tr-error-choice-reads-ask-and-honours-the-answer ()
+  (let ((tr--stack nil)
+        (tr-error-policy 'ask)
+        (stop (list :label "s" :form '(ignore))))
+    (dolist (pair '((?s . skip) (?r . retry) (?a . abort)))
+      (tr-test-with-stub read-multiple-choice
+          (lambda (&rest _) (list (car pair)))
+        (should (eq (tr--error-choice stop '(error "x")) (cdr pair)))))))
 
 ;;;; Beginning and ending
 
@@ -302,247 +393,18 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
     (should (string-match-p "2 stops" (tr--tour-annotation "T")))
     (should (string-match-p "undefined" (tr--tour-annotation "gone")))))
 
-;;;; Editing the registry
-
-(ert-deftest tr-add-tour-appends-a-stop ()
-  (tr-test-with-tours
-    (tr-plan-tour "a0" (ignore) :name "T")
-    (tr-add-tour "a1" '(ignore) "T")
-    (should (= 2 (length (tr--stops "T"))))
-    (should (equal (plist-get (nth 1 (tr--stops "T")) :label) "a1"))))
-
-(ert-deftest tr-nest-tour-inserts-a-nesting-stop ()
-  (tr-test-with-tours
-    (tr-plan-tour "a0" (ignore) :name "P")
-    (tr-plan-tour "b0" (ignore) :name "C")
-    (tr-nest-tour "P" "C")
-    (let ((stop (nth 1 (tr--stops "P"))))
-      (should (equal (plist-get stop :label) "C"))
-      (should (tr--stop-nests-p stop "C")))))
-
-(ert-deftest tr-raise-tour-inlines-the-nested-stops ()
-  (tr-test-with-tours
-    (tr-plan-tour "b0" (ignore) :name "B")
-    (tr-plan-tour "a0" (ignore)
-                  "take-b" (tr-plan-tour "b0" (ignore) :name "B")
-                  :name "A")
-    (tr-raise-tour "B")
-    (let ((stops (tr--stops "A")))
-      (should (= 2 (length stops)))
-      (should (equal (plist-get (nth 0 stops) :label) "a0"))
-      (should (equal (plist-get (nth 1 stops) :label) "b0")))))
-
-(ert-deftest tr-raise-tour-complains-when-nothing-nests-it ()
-  (tr-test-with-tours
-    (tr-plan-tour "a0" (ignore) :name "A")
-    (should-error (tr-raise-tour "A") :type 'user-error)))
-
-(ert-deftest tr-remove-tour-drops-the-registration ()
-  (tr-test-with-tours
-    (let ((tr-tour-directory (make-temp-file "touring-test" t)))
-      (unwind-protect
-          (progn
-            (tr-plan-tour "x" (ignore) :name "Gone")
-            (tr-remove-tour "Gone")     ; nothing saved, so no question asked
-            (should-not (gethash "Gone" tr--tours)))
-        (delete-directory tr-tour-directory t)))))
-
-;;;; Persistence
-
-(ert-deftest tr-tour-file-sanitises-the-name ()
-  (let ((tr-tour-directory "/tmp/touring/"))
-    (should (equal (file-name-nondirectory (tr--tour-file "Demo/One"))
-                   "Demo_One.eld"))))
-
-(ert-deftest tr-save-and-load-round-trip ()
-  (tr-test-with-tours
-    (let ((tr-tour-directory (make-temp-file "touring-test" t)))
-      (unwind-protect
-          (progn
-            (tr-plan-tour "one" (ignore) "two" (message "hi") :name "Saved")
-            (tr-save-tour "Saved")
-            (should (file-exists-p (tr--tour-file "Saved")))
-            (setq tr--tours (make-hash-table :test #'equal))
-            (tr-load-tours)
-            (should (tr--tour-p (gethash "Saved" tr--tours)))
-            (should (equal (nth 0 (tr--stops "Saved"))
-                           '(:label "one" :form (ignore))))
-            (should (equal (nth 1 (tr--stops "Saved"))
-                           '(:label "two" :form (message "hi")))))
-        (delete-directory tr-tour-directory t)))))
-
-;;;; Buffer tours
-
-(ert-deftest tr-buffer-tour-builds-visit-stops ()
-  (tr-test-with-tours
-    (tr-buffer-tour "Files" '("/tmp/a.el" ("/tmp/b.el" . 42)))
-    (let ((stops (tr--stops "Files")))
-      (should (equal (mapcar (lambda (s) (plist-get s :label)) stops)
-                     '("a.el" "b.el @42")))
-      (should (equal (plist-get (nth 0 stops) :form)
-                     '(tr-visit-buffer (quote "/tmp/a.el"))))
-      (should (equal (plist-get (nth 1 stops) :form)
-                     '(tr-visit-buffer (quote ("/tmp/b.el" . 42))))))))
-
-(ert-deftest tr-visit-buffer-visits-a-file-and-moves-point ()
-  (let ((file (make-temp-file "touring" nil ".txt"))
-        (origin (current-buffer)))
-    (unwind-protect
-        (progn
-          (with-temp-file file (insert "hello world\n"))
-          (tr-visit-buffer (cons file 3))
-          (should (equal (file-truename (buffer-file-name))
-                         (file-truename file)))
-          (should (= 3 (point))))
-      (let ((buf (get-file-buffer file)))
-        (when buf (kill-buffer buf)))
-      (switch-to-buffer origin)
-      (delete-file file))))
-
-;;;; Previews
-
-(ert-deftest tr-preview-target-finds-a-live-buffer ()
-  (let ((buf (get-buffer-create " *tr-test-live*")))
-    (unwind-protect
-        (let* ((stop (list :label "b"
-                           :form (list 'tr-visit-buffer
-                                       (list 'quote " *tr-test-live*"))))
-               (target (tr--preview-target stop)))
-          (should (consp target))
-          (should (eq (car target) buf))
-          (should (= 1 (cdr target))))
-      (kill-buffer buf))))
-
-(ert-deftest tr-preview-target-falls-back-to-the-form ()
-  (let ((target (tr--preview-target (list :label "x" :form '(message "hi")))))
-    (should (stringp target))
-    (should (string-match-p "Will run" target))
-    (should (string-match-p "message" target))))
-
-(ert-deftest tr-preview-target-uses-a-supplied-function ()
-  (let* ((stop (list :label "x" :form '(ignore)
-                     :preview (lambda (_stop) "custom preview")))
-         (target (tr--preview-target stop)))
-    (should (equal target "custom preview"))))
-
-;;;; Stubbing helpers
-
-(defmacro tr-test-with-stub (fn value &rest body)
-  "Evaluate BODY with FN overridden by VALUE, restoring on exit."
-  (declare (indent 2))
-  (let ((stub (make-symbol "stub")))
-    `(let ((,stub ,value))
-       (advice-add ',fn :override ,stub)
-       (unwind-protect (progn ,@body)
-         (advice-remove ',fn ,stub)))))
-
-(defun tr-test-answers (&rest values)
-  "Return a stub that pops successive answers from VALUES, one per call."
-  (lambda (&rest _) (prog1 (car values) (setq values (cdr values)))))
-
-;;;; Splitting args into stops
-
-(ert-deftest tr-split-stops-pairs-labels-with-forms ()
-  (should (equal (tr--split-stops '("a" (foo) "b" (bar) :name "T"))
-                 '((("a" foo) ("b" bar)) :name "T"))))
-
-(ert-deftest tr-split-stops-on-only-keywords ()
-  (should (equal (tr--split-stops '(:name "T")) '(nil :name "T"))))
-
-(ert-deftest tr-eager-p-only-matches-a-bare-plan-tour ()
-  (should (tr--eager-p '(tr-plan-tour "x" (ignore))))
-  (should-not (tr--eager-p '(progn (tr-plan-tour "x" (ignore)))))
-  (should-not (tr--eager-p 'tr-plan-tour))
-  (should-not (tr--eager-p "str"))
-  (should-not (tr--eager-p nil)))
-
-(ert-deftest tr-stop-form-quotes-plain-forms ()
-  (should (equal (tr--stop-form '("L" (ignore)))
-                 '(list :label "L" :form '(quote (ignore))))))
-
-(ert-deftest tr-stop-form-leaves-a-nested-plan-tour-as-data ()
-  (should (equal (tr--stop-form '("L" (tr-plan-tour "x" (ignore))))
-                 '(list :label "L"
-                        :form (list 'quote (tr-plan-tour "x" (ignore)))))))
-
-;;;; Planning details
-
-(ert-deftest tr-plan-tour-stores-a-tour-level-error-policy ()
-  (tr-test-with-tours
-    (tr-plan-tour "x" (ignore) :on-error 'skip :name "T")
-    (should (eq (plist-get (gethash "T" tr--tours) :on-error) 'skip))))
-
-(ert-deftest tr-plan-tour-evaluates-a-label-form-at-plan-time ()
-  (tr-test-with-tours
-    (let ((label (format "stop-%d" 1)))
-      (tr-plan-tour label (ignore) :name "T"))
-    (should (equal (plist-get (car (tr--stops "T")) :label) "stop-1"))))
-
-(ert-deftest tr-add-tour-creates-a-tour-when-missing ()
-  (tr-test-with-tours
-    (tr-add-tour "first" '(ignore) "NewTour")
-    (should (= 1 (length (tr--stops "NewTour"))))
-    (should (equal (plist-get (gethash "NewTour" tr--tours) :name)
-                   "NewTour"))))
-
-(ert-deftest tr-add-tour-appends-to-current-tour-when-name-omitted ()
-  (tr-test-with-tours
-    (tr-plan-tour "a0" (ignore) :name "T")
-    (tr-begin-tour "T")
-    (tr-add-tour "a1" '(ignore))
-    (should (= 2 (length (tr--stops "T"))))))
-
-(ert-deftest tr-nest-tour-at-an-index ()
-  (tr-test-with-tours
-    (tr-plan-tour "a0" (ignore) "a1" (ignore) :name "P")
-    (tr-plan-tour "b0" (ignore) :name "C")
-    (tr-nest-tour "P" "C" 1)
-    (should (equal (mapcar (lambda (s) (plist-get s :label))
-                           (tr--stops "P"))
-                   '("a0" "C" "a1")))))
-
-;;;; Error policies
-
-(ert-deftest tr-error-policy-stop-wins-over-tour-and-option ()
-  (tr-test-with-tours
-    (let ((tr-error-policy 'abort)
-          (stop (list :label "s" :form '(ignore) :on-error 'skip)))
-      (should (eq (tr--error-policy stop) 'skip)))))
-
-(ert-deftest tr-error-policy-falls-back-to-tour-then-option ()
-  (tr-test-with-tours
-    (tr-plan-tour "x" (ignore) :on-error 'skip :name "T")
-    (tr-begin-tour "T")
-    (should (eq (tr--error-policy (list :label "s" :form '(ignore))) 'skip))))
-
-(ert-deftest tr-error-policy-falls-back-to-the-user-option ()
-  (tr-test-with-tours
-    (setq tr-error-policy 'skip)
-    (should (eq (tr--error-policy (list :label "s" :form '(ignore))) 'skip))))
-
-(ert-deftest tr-error-choice-reads-ask-and-honours-the-answer ()
-  (let ((tr--stack nil)
-        (tr-error-policy 'ask)
-        (stop (list :label "s" :form '(ignore))))
-    (dolist (pair '((?s . skip) (?r . retry) (?a . abort)))
-      (tr-test-with-stub read-multiple-choice
-          (lambda (&rest _) (list (car pair)))
-        (should (eq (tr--error-choice stop '(error "x")) (cdr pair)))))))
-
-;;;; Menu reading
-
 (ert-deftest tr-menu-read-offers-up-only-when-nested ()
   (let (seen)
     (tr-test-with-stub completing-read
         (lambda (_prompt collection &rest _)
-          (setq seen (mapcar #'car (funcall collection "" nil nil)))
+          (setq seen (all-completions "" collection))
           "T")
       (tr--menu-read '(("T"))))
     (should-not (member ".." seen)))
   (let (seen)
     (tr-test-with-stub completing-read
         (lambda (_prompt collection &rest _)
-          (setq seen (mapcar #'car (funcall collection "" nil nil)))
+          (setq seen (all-completions "" collection))
           "T")
       (tr--menu-read '(("T") ("T"))))
     (should (member ".." seen))))
@@ -668,6 +530,155 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
 (ert-deftest tr-commit-tour-errors-outside-an-editor ()
   (should-error (tr-commit-tour) :type 'user-error))
 
+;;;; Editing the registry
+
+(ert-deftest tr-add-tour-appends-a-stop ()
+  (tr-test-with-tours
+    (tr-plan-tour "a0" (ignore) :name "T")
+    (tr-add-tour "a1" '(ignore) "T")
+    (should (= 2 (length (tr--stops "T"))))
+    (should (equal (plist-get (nth 1 (tr--stops "T")) :label) "a1"))))
+
+(ert-deftest tr-add-tour-creates-a-tour-when-missing ()
+  (tr-test-with-tours
+    (tr-add-tour "first" '(ignore) "NewTour")
+    (should (= 1 (length (tr--stops "NewTour"))))
+    (should (equal (plist-get (gethash "NewTour" tr--tours) :name)
+                   "NewTour"))))
+
+(ert-deftest tr-add-tour-appends-to-current-tour-when-name-omitted ()
+  (tr-test-with-tours
+    (tr-plan-tour "a0" (ignore) :name "T")
+    (tr-begin-tour "T")
+    (tr-add-tour "a1" '(ignore))
+    (should (= 2 (length (tr--stops "T"))))))
+
+(ert-deftest tr-nest-tour-inserts-a-nesting-stop ()
+  (tr-test-with-tours
+    (tr-plan-tour "a0" (ignore) :name "P")
+    (tr-plan-tour "b0" (ignore) :name "C")
+    (tr-nest-tour "P" "C")
+    (let ((stop (nth 1 (tr--stops "P"))))
+      (should (equal (plist-get stop :label) "C"))
+      (should (tr--stop-nests-p stop "C")))))
+
+(ert-deftest tr-nest-tour-at-an-index ()
+  (tr-test-with-tours
+    (tr-plan-tour "a0" (ignore) "a1" (ignore) :name "P")
+    (tr-plan-tour "b0" (ignore) :name "C")
+    (tr-nest-tour "P" "C" 1)
+    (should (equal (mapcar (lambda (s) (plist-get s :label))
+                           (tr--stops "P"))
+                   '("a0" "C" "a1")))))
+
+(ert-deftest tr-raise-tour-inlines-the-nested-stops ()
+  (tr-test-with-tours
+    (tr-plan-tour "b0" (ignore) :name "B")
+    (tr-plan-tour "a0" (ignore)
+                  "take-b" (tr-plan-tour "b0" (ignore) :name "B")
+                  :name "A")
+    (tr-raise-tour "B")
+    (let ((stops (tr--stops "A")))
+      (should (= 2 (length stops)))
+      (should (equal (plist-get (nth 0 stops) :label) "a0"))
+      (should (equal (plist-get (nth 1 stops) :label) "b0")))))
+
+(ert-deftest tr-raise-tour-complains-when-nothing-nests-it ()
+  (tr-test-with-tours
+    (tr-plan-tour "a0" (ignore) :name "A")
+    (should-error (tr-raise-tour "A") :type 'user-error)))
+
+(ert-deftest tr-remove-tour-drops-the-registration ()
+  (tr-test-with-tours
+    (let ((tr-tour-directory (make-temp-file "touring-test" t)))
+      (unwind-protect
+          (progn
+            (tr-plan-tour "x" (ignore) :name "Gone")
+            (tr-remove-tour "Gone")     ; nothing saved, so no question asked
+            (should-not (gethash "Gone" tr--tours)))
+        (delete-directory tr-tour-directory t)))))
+
+;;;; Persistence
+
+(ert-deftest tr-tour-file-sanitises-the-name ()
+  (let ((tr-tour-directory "/tmp/touring/"))
+    (should (equal (file-name-nondirectory (tr--tour-file "Demo/One"))
+                   "Demo_One.eld"))))
+
+(ert-deftest tr-save-and-load-round-trip ()
+  (tr-test-with-tours
+    (let ((tr-tour-directory (make-temp-file "touring-test" t)))
+      (unwind-protect
+          (progn
+            (tr-plan-tour "one" (ignore) "two" (message "hi") :name "Saved")
+            (tr-save-tour "Saved")
+            (should (file-exists-p (tr--tour-file "Saved")))
+            (setq tr--tours (make-hash-table :test #'equal))
+            (tr-load-tours)
+            (should (tr--tour-p (gethash "Saved" tr--tours)))
+            (should (equal (nth 0 (tr--stops "Saved"))
+                           '(:label "one" :form (ignore))))
+            (should (equal (nth 1 (tr--stops "Saved"))
+                           '(:label "two" :form (message "hi")))))
+        (delete-directory tr-tour-directory t)))))
+
+(ert-deftest tr-write-tour-to-an-explicit-file ()
+  (tr-test-with-tours
+    (let ((file (make-temp-file "tr-tour" nil ".eld")))
+      (unwind-protect
+          (progn
+            (tr-plan-tour "x" (ignore) :name "W")
+            (tr-write-tour (gethash "W" tr--tours) file)
+            (should (file-exists-p file))
+            (with-temp-buffer
+              (insert-file-contents file)
+              (goto-char (point-min))
+              (search-forward "\n")     ; skip the modeline comment
+              (let ((tour (read (current-buffer))))
+                (should (tr--tour-p tour))
+                (should (equal (plist-get tour :name) "W")))))
+        (when (file-exists-p file) (delete-file file))))))
+
+;;;; Buffer tours
+
+(ert-deftest tr-buffer-tour-builds-visit-stops ()
+  (tr-test-with-tours
+    (tr-buffer-tour "Files" '("/tmp/a.el" ("/tmp/b.el" . 42)))
+    (let ((stops (tr--stops "Files")))
+      (should (equal (mapcar (lambda (s) (plist-get s :label)) stops)
+                     '("a.el" "b.el @42")))
+      (should (equal (plist-get (nth 0 stops) :form)
+                     '(tr-visit-buffer (quote "/tmp/a.el"))))
+      (should (equal (plist-get (nth 1 stops) :form)
+                     '(tr-visit-buffer (quote ("/tmp/b.el" . 42))))))))
+
+(ert-deftest tr-buffer-tour-accepts-live-buffers ()
+  (tr-test-with-tours
+    (let ((buf (get-buffer-create " *tr-test-tour-buf*")))
+      (unwind-protect
+          (progn
+            (tr-buffer-tour "Live" (list buf))
+            (should (equal (plist-get (car (tr--stops "Live")) :label)
+                           " *tr-test-tour-buf*"))
+            (should (equal (plist-get (car (tr--stops "Live")) :form)
+                           (list 'tr-visit-buffer (list 'quote buf)))))
+        (kill-buffer buf)))))
+
+(ert-deftest tr-visit-buffer-visits-a-file-and-moves-point ()
+  (let ((file (make-temp-file "touring" nil ".txt"))
+        (origin (current-buffer)))
+    (unwind-protect
+        (progn
+          (with-temp-file file (insert "hello world\n"))
+          (tr-visit-buffer (cons file 3))
+          (should (equal (file-truename (buffer-file-name))
+                         (file-truename file)))
+          (should (= 3 (point))))
+      (let ((buf (get-file-buffer file)))
+        (when buf (kill-buffer buf)))
+      (switch-to-buffer origin)
+      (delete-file file))))
+
 ;;;; Buffer list editor (unit level)
 
 (ert-deftest tr-buffer-list-render-lists-specs-and-marks-the-current ()
@@ -756,7 +767,31 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
   (should (eq (lookup-key tr-buffer-list-mode-map "q")
               #'tr-buffer-list-abort)))
 
-;;;; Preview targets
+;;;; Previews
+
+(ert-deftest tr-preview-target-finds-a-live-buffer ()
+  (let ((buf (get-buffer-create " *tr-test-live*")))
+    (unwind-protect
+        (let* ((stop (list :label "b"
+                           :form (list 'tr-visit-buffer
+                                       (list 'quote " *tr-test-live*"))))
+               (target (tr--preview-target stop)))
+          (should (consp target))
+          (should (eq (car target) buf))
+          (should (= 1 (cdr target))))
+      (kill-buffer buf))))
+
+(ert-deftest tr-preview-target-falls-back-to-the-form ()
+  (let ((target (tr--preview-target (list :label "x" :form '(message "hi")))))
+    (should (stringp target))
+    (should (string-match-p "Will run" target))
+    (should (string-match-p "message" target))))
+
+(ert-deftest tr-preview-target-uses-a-supplied-function ()
+  (let* ((stop (list :label "x" :form '(ignore)
+                     :preview (lambda (_stop) "custom preview")))
+         (target (tr--preview-target stop)))
+    (should (equal target "custom preview"))))
 
 (ert-deftest tr-preview-target-shows-a-compound-form ()
   "The fallback must fire for a form that is not visit-shaped."
@@ -794,39 +829,6 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
   (let ((long (tr--form-preview (make-list 100 'x))))
     (should (<= (length long) 48))
     (should (string-suffix-p "..." long))))
-
-;;;; Persistence
-
-(ert-deftest tr-write-tour-to-an-explicit-file ()
-  (tr-test-with-tours
-    (let ((file (make-temp-file "tr-tour" nil ".eld")))
-      (unwind-protect
-          (progn
-            (tr-plan-tour "x" (ignore) :name "W")
-            (tr-write-tour (gethash "W" tr--tours) file)
-            (should (file-exists-p file))
-            (with-temp-buffer
-              (insert-file-contents file)
-              (goto-char (point-min))
-              (search-forward "\n")     ; skip the modeline comment
-              (let ((tour (read (current-buffer))))
-                (should (tr--tour-p tour))
-                (should (equal (plist-get tour :name) "W")))))
-        (when (file-exists-p file) (delete-file file))))))
-
-;;;; Buffer tours with live buffers
-
-(ert-deftest tr-buffer-tour-accepts-live-buffers ()
-  (tr-test-with-tours
-    (let ((buf (get-buffer-create " *tr-test-tour-buf*")))
-      (unwind-protect
-          (progn
-            (tr-buffer-tour "Live" (list buf))
-            (should (equal (plist-get (car (tr--stops "Live")) :label)
-                           " *tr-test-tour-buf*"))
-            (should (equal (plist-get (car (tr--stops "Live")) :form)
-                           (list 'tr-visit-buffer (list 'quote buf)))))
-        (kill-buffer buf)))))
 
 (provide 'touring-tests)
 ;;; touring-tests.el ends here
