@@ -1,5 +1,26 @@
 (require 'pp)
 
+(defcustom em-topsort-follow-quotes t
+  "Whether a quoted symbol counts as a dependency.
+When non-nil, `'foo' in a definition's body makes that definition
+depend on a top-level `foo'.  Quoted lists are never followed."
+  :type 'boolean :group 'em-topsort)
+
+(defun em-topsort--refs (form acc)
+  "Collect symbols referenced by FORM into ACC.
+Quoted symbols count when `em-topsort-follow-quotes' is non-nil;
+quoted lists are never entered."
+  (cond
+   ((symbolp form) (cons form acc))
+   ((consp form)
+    (cond
+     ((eq (car form) 'quote)
+      (let ((x (nth 1 form)))
+        (if (and em-topsort-follow-quotes (symbolp x)) (cons x acc) acc)))
+     ((eq (car form) 'function) (em-topsort--refs (nth 1 form) acc))
+     (t (em-topsort--refs (cdr form) (em-topsort--refs (car form) acc)))))
+   (t acc)))
+
 (defun tr--buffer-label (spec)
   "Return a stop label for the buffer SPEC."
   (let* ((what (if (consp spec) (car spec) spec))
@@ -10,23 +31,22 @@
                      (t what))))
     (if pos (format "%s @%d" name pos) name)))
 
-(defun tr--buffer-list-edit (&optional initial)
-  "Edit a list of buffer specs.  Return the list, or nil if aborted."
-  (let ((buf (get-buffer-create "*Tour Buffers*")))
-    (with-current-buffer buf
-      (tr-buffer-list-mode)
-      (setq tr--edit-specs (copy-sequence initial)
-            tr--edit-index 0
-            tr--edit-result nil
-            tr--edit-done nil)
-      (tr--buffer-list-render))
-    (pop-to-buffer buf)
-    (unwind-protect
-        (progn
-          (recursive-edit)
-          (with-current-buffer buf
-            (and tr--edit-done tr--edit-result)))
-      (when (buffer-live-p buf) (kill-buffer buf)))))
+(defvar tr--current-tour nil
+  "Name of the tour whose stops are being taken.")
+
+(defun tr--eager-p (form)
+  "Non-nil if FORM is a bare `tr-plan-tour' call, to be planned immediately."
+  (and (consp form) (eq (car form) 'tr-plan-tour)))
+
+(defvar-local tr--edit-done nil "Non-nil once the editor was accepted.")
+
+(defvar-local tr--edit-index 0 "Index of the selected spec.")
+
+(defvar-local tr--edit-result nil "Specs accepted by the editor.")
+
+;;;; Registry and data
+
+(defvar-local tr--edit-specs nil "Buffer specs being edited.")
 
 (defun tr--buffer-list-render ()
   "Redraw the buffer tour editor."
@@ -46,26 +66,6 @@
     (goto-char (point-min))
     (set-buffer-modified-p nil)))
 
-(defvar tr--current-tour nil
-  "Name of the tour whose stops are being taken.")
-
-(defun tr--descend (name &optional index)
-  "Push a frame for the tour named NAME at INDEX (default 0) and run it."
-  (unless (tr--stops name) (user-error "No such tour: %s" name))
-  (push (cons name (or index 0)) tr--stack)
-  (setq tr--current-tour name)
-  (tr--run-current-stop))
-
-(defun tr--eager-p (form)
-  "Non-nil if FORM is a bare `tr-plan-tour' call, to be planned immediately."
-  (and (consp form) (eq (car form) 'tr-plan-tour)))
-
-(defvar-local tr--edit-result nil "Specs accepted by the editor.")
-
-;;;; Registry and data
-
-(defvar-local tr--edit-specs nil "Buffer specs being edited.")
-
 (defvar-local tr--edit-tour-name nil
   "Name of the tour being edited by `tr-edit-tour'.")
 
@@ -81,16 +81,6 @@
   (if (or (<= index 0) (null lst))
       (cons item lst)
     (cons (car lst) (tr--insert-at (cdr lst) (1- index) item))))
-
-;;;; Defining tours
-
-(defun tr--leave-tour ()
-  "Finish the innermost tour and resume the parent after the spawning stop."
-  (if (tr--up-one)
-      (progn
-        (setcdr (car tr--stack) (1+ (cdar tr--stack)))
-        (tr--run-current-stop))
-    (tr-end-tour)))
 
 (defun tr--list-delete (lst index)
   "Return a copy of LST without its INDEXth element."
@@ -133,45 +123,6 @@
                          (cons 'group (cdr node)))
                    out))))))
 
-(defun tr--menu-read (nodes)
-  "Read one choice from the menu stack NODES, whose car is the current level."
-  (let* ((up (cdr nodes))
-         (entries (tr--menu-entries (car nodes)))
-         (table (if up
-                    (cons (cons ".." (cons 'up nil)) entries)
-                  entries))
-         (annot (lambda (cand)
-                  (let ((cell (cdr (assoc cand table))))
-                    (pcase cell
-                      (`(tour . ,name) (tr--tour-annotation name))
-                      (`(group . ,kids)
-                       (format "  %d entr%s" (length kids)
-                               (if (= 1 (length kids)) "y" "ies")))
-                      (_ ""))))))
-    (cdr (assoc (completing-read
-                 (if up "Tour (.. goes up): " "Tour: ")
-                 (lambda (str pred action)
-                   (if (eq action 'metadata)
-                       `(metadata (category . tr-tour)
-                                  (annotation-function . ,annot))
-                     (complete-with-action action table str pred)))
-                 nil t)
-                table))))
-
-(defun tr--menu-root ()
-  "Return the top level of the tour menu."
-  (let (all)
-    (maphash (lambda (k _) (push k all)) tr--tours)
-    (setq all (sort all #'string<))
-    (cond
-     ((null tr-tour-menu) all)
-     (t
-      (let ((others (when tr-menu-show-unlisted
-                      (let ((listed (tr--listed tr-tour-menu)))
-                        (seq-remove (lambda (k) (member k listed)) all)))))
-        (append tr-tour-menu
-                (and others (list (cons "Other tours" others)))))))))
-
 (defvar tr--origin nil
   "The (BUFFER POINT) pair to return to when the tour ends.")
 
@@ -180,79 +131,20 @@
   (cond ((fboundp 'vertico--candidate) (vertico--candidate))
         (t (minibuffer-contents-no-properties))))
 
-(defun tr--preview-setup ()
-  (add-hook 'post-command-hook #'tr--preview-update 90 t)
-  (tr--preview-update))
-
-(defun tr--preview-show (target)          ; no with-selected-window anywhere
-  (when target
-    (let* ((win (tr--preview-window-get))
-           (buf (if (consp target) (car target) (get-buffer-create " *tr-preview*")))
-           (pos (if (consp target) (cdr target) (point-min))))
-      (unless (consp target)
-        (with-current-buffer buf
-          (let ((inhibit-read-only t)) (erase-buffer) (insert target))))
-      (set-window-buffer win buf)
-      (set-window-point win (min pos (with-current-buffer buf (point-max)))))))
-
-(defun tr--preview-spec-target (spec)
-  "Return (BUFFER . POSITION) for buffer SPEC, or a string explaining why not."
-  (let* ((what (if (consp spec) (car spec) spec))
-         (pos (and (consp spec) (cdr spec)))
-         (buf (cond ((bufferp what) what)
-                    ((get-buffer what))
-                    ((and tr-preview-open-files
-                          (stringp what)
-                          (file-readable-p what))
-                     (find-file-noselect what)))))
-    (if buf
-        (cons buf (or pos 1))
-      (format "%s -- not visited yet" what))))
+(defconst tr--preview-param 'tr-preview
+  "Window parameter marking the preview side window.")
 
 (defvar tr--preview-table nil "Alist mapping candidates to stops, for previews.")
 
-(defun tr--preview-target (stop)
-  "Return a preview for STOP: (BUFFER . POSITION) or a string.
-Calls STOP's :preview function if given; otherwise recognises visit-shaped
-forms.  Never evaluates STOP's body."
-  (let ((custom (plist-get stop :preview))
-        (form (plist-get stop :form)))
-    (cond
-     ((functionp custom) (funcall custom stop))
-     ((pcase form
-        (`(tr-visit-buffer (quote ,spec)) (tr--preview-spec-target spec))
-        (`(find-file ,(and (pred stringp) file))
-         (tr--preview-spec-target file))
-        (`(switch-to-buffer ,(and (pred stringp) name))
-         (tr--preview-spec-target name))
-        (_ nil)))
-     (t (concat "Will run:\n\n" (pp-to-string form))))))
+;;;; Running stops
+
+(defvar tr--preview-window nil "Window showing the current stop preview.")
 
 (defun tr--preview-teardown ()
   "Close the preview window."
   (when (and tr--preview-window (window-live-p tr--preview-window))
     (delete-window tr--preview-window))
   (setq tr--preview-window nil))
-
-(defun tr--preview-update ()
-  "Preview the stop belonging to the current completion candidate.
-Never signals, so `safe_run_hooks' cannot drop it from `post-command-hook'."
-  (ignore-errors
-    (let* ((cand (tr--preview-candidate))
-           (cell (and cand (cdr (assoc cand tr--preview-table)))))
-      (when (eq (car-safe cell) 'stop)
-        (tr--preview-show (tr--preview-target (cadr cell)))))))
-
-(defun tr--preview-update ()
-  "Preview the stop belonging to the current completion candidate."
-  (let* ((cand (tr--preview-candidate))
-         (cell (and cand (cdr (assoc cand tr--preview-table)))))
-    (when (eq (car-safe cell) 'stop)
-      (tr--preview-show (tr--preview-target (cadr cell))))))
-
-;;;; Running stops
-
-(defvar tr--preview-window nil "Window showing the current stop preview.")
 
 (defun tr--preview-window-get ()
   "Return the preview side window, creating it only if none exists."
@@ -267,6 +159,17 @@ Never signals, so `safe_run_hooks' cannot drop it from `post-command-hook'."
                    (window-width . 0.4)
                    (window-parameters . ((tr-preview . t)))))))))
 
+(defun tr--preview-show (target)          ; no with-selected-window anywhere
+  (when target
+    (let* ((win (tr--preview-window-get))
+           (buf (if (consp target) (car target) (get-buffer-create " *tr-preview*")))
+           (pos (if (consp target) (cdr target) (point-min))))
+      (unless (consp target)
+        (with-current-buffer buf
+          (let ((inhibit-read-only t)) (erase-buffer) (insert target))))
+      (set-window-buffer win buf)
+      (set-window-point win (min pos (with-current-buffer buf (point-max)))))))
+
 (defun tr--preview-window-get ()
   (or (and tr--preview-window (window-live-p tr--preview-window) tr--preview-window)
       (setq tr--preview-window
@@ -276,80 +179,6 @@ Never signals, so `safe_run_hooks' cannot drop it from `post-command-hook'."
                  (get-buffer-create " *tr-preview*")
                  '((side . right) (window-width . 0.4)
                    (window-parameters . ((tr-preview . t)))))))))
-
-(defun tr--prompt-error (stop err)
-  "Ask what to do about ERR raised by STOP, honouring STOP's :on-error."
-  (let* ((policy (or (plist-get stop :on-error) 'ask))
-         (choice (if (eq policy 'ask)
-                     (car (read-multiple-choice
-                           (format "Stop %S failed: %s"
-                                   (plist-get stop :label)
-                                   (error-message-string err))
-                           '((?s "skip") (?r "retry") (?a "abort"))))
-                   policy)))
-    (pcase choice
-      ((or 'skip ?s) nil)
-      ((or 'retry ?r) (tr--run-stop stop))
-      ((or 'abort ?a) (signal (car err) (cdr err)))
-      (_ nil))))
-
-(defun tr--raise-stops (stops child)
-  "Inline CHILD's stops into STOPS, replacing nesting stops for CHILD."
-  (let (changed out)
-    (dolist (stop stops)
-      (if (tr--stop-nests-p stop (plist-get child :name))
-          (progn
-            (setq changed t)
-            (dolist (s (plist-get child :stops))
-              (setq out (append out (list s)))))
-        (setq out (append out (list stop)))))
-    (if changed out stops)))
-
-(defun tr--read-tour-name (&optional prompt)
-  "Read the name of a registered tour."
-  (let (names)
-    (maphash (lambda (k _) (push k names)) tr--tours)
-    (completing-read (or prompt "Tour: ")
-                     (sort names #'string<) nil t)))
-
-(defun tr--register-tour (tour)
-  "Register TOUR in `tr--tours' under its :name, replacing any namesake."
-  (puthash (plist-get tour :name) tour tr--tours)
-  tour)
-
-(defun tr--rewind-deep ()
-  "Rewind the innermost tour, and any sub-tour its run enters, to the end."
-  (let ((depth 0) (more t))
-    (while (and more tr--stack (< depth tr--max-back-depth))
-      (setq depth (1+ depth))
-      (let ((last (1- (length (tr--stops (caar tr--stack))))))
-        (if (< last 0)
-            (setq more nil)
-          (let ((frames (length tr--stack)))
-            (tr--run-at last)
-            (setq more (> (length tr--stack) frames))))))))
-
-(defun tr--run-at (index)
-  "Position the innermost frame at INDEX and run that stop."
-  (setcdr (car tr--stack) index)
-  (tr--run-current-stop))
-
-(defun tr--run-current-stop ()
-  "Run the innermost frame's stop, descending into it if it yields a tour."
-  (when tr--stack
-    (let* ((frame (car tr--stack))
-           (stops (tr--stops (car frame))))
-      (if (>= (cdr frame) (length stops))
-          (tr--leave-tour)
-        (let ((value (tr--run-stop (nth (cdr frame) stops))))
-          (when (tr--tour-p value)
-            (tr--descend (plist-get value :name) 0)))))))
-
-(defun tr--run-stop (stop)
-  "Evaluate STOP's form and return its value, prompting on error."
-  (condition-case err
-      (eval (plist-get stop :form) t)
-    (error (tr--prompt-error stop err))))
 
 ;;;; Moving between stops
 
@@ -365,52 +194,12 @@ STOPS is a list of (LABEL . FORM) pairs, read until the first keyword."
 (defvar tr--stack nil
   "Stack of (TOUR-NAME . INDEX) frames, innermost first.  INDEX is 0-based.")
 
-(defun tr--start-index (name start)
-  "Translate START (1-based number, label, or nil) into an index for NAME."
-  (let ((stops (tr--stops name)))
-    (cond ((null start) 0)
-          ((integerp start)
-           (max 0 (min (1- start) (1- (length stops)))))
-          ((stringp start)
-           (or (let ((i 0) found)
-                 (dolist (s stops found)
-                   (when (equal (plist-get s :label) start) (setq found i))
-                   (setq i (1+ i))))
-               0))
-          (t 0))))
-
 (defun tr--stop-form (pair)
   "Return the code building a stop plist from the (LABEL . FORM) PAIR."
   `(list :label ,(car pair)
          :form ,(if (tr--eager-p (cdr pair))
                     `(list 'quote ,(cdr pair))
                   `(quote ,(cdr pair)))))
-
-;;;; Picking
-
-(defun tr--stop-nests-p (stop name)
-  "Non-nil if STOP is a nesting stop for the tour named NAME."
-  (let ((form (plist-get stop :form)))
-    (and (eq (car-safe form) 'quote)
-         (tr--tour-p (cadr form))
-         (equal (plist-get (cadr form) :name) name))))
-
-(defun tr--stops (name)
-  "Return the stop list of the tour named NAME."
-  (plist-get (gethash name tr--tours) :stops))
-
-(defun tr--tour-annotation (name)
-  "Return a right-hand annotation for the tour named NAME."
-  (let ((tour (gethash name tr--tours)))
-    (cond ((null tour) "  (undefined)")
-          (t (let ((n (length (plist-get tour :stops))))
-               (format "  %d stop%s" n (if (= n 1) "" "s")))))))
-
-(defun tr--tour-file (name)
-  "Return the file `tr-save-tour' uses for the tour named NAME."
-  (expand-file-name
-   (concat (replace-regexp-in-string "[^[:alnum:]-]" "_" name) ".eld")
-   tr-tour-directory))
 
 ;;; touring.el --- Tour buffers, and make demos  -*- lexical-binding: t; -*-
 
@@ -443,8 +232,91 @@ STOPS is a list of (LABEL . FORM) pairs, read until the first keyword."
   "Non-nil if X looks like a tour plist."
   (and (consp x) (plist-member x :stops)))
 
+;;;; Picking
+
+(defun tr--stop-nests-p (stop name)
+  "Non-nil if STOP is a nesting stop for the tour named NAME."
+  (let ((form (plist-get stop :form)))
+    (and (eq (car-safe form) 'quote)
+         (tr--tour-p (cadr form))
+         (equal (plist-get (cadr form) :name) name))))
+
+(defun tr--raise-stops (stops child)
+  "Inline CHILD's stops into STOPS, replacing nesting stops for CHILD."
+  (let (changed out)
+    (dolist (stop stops)
+      (if (tr--stop-nests-p stop (plist-get child :name))
+          (progn
+            (setq changed t)
+            (dolist (s (plist-get child :stops))
+              (setq out (append out (list s)))))
+        (setq out (append out (list stop)))))
+    (if changed out stops)))
+
 (defvar tr--tours (make-hash-table :test #'equal)
   "Registry of tours, keyed by name.")
+
+(defun tr--read-tour-name (&optional prompt)
+  "Read the name of a registered tour."
+  (let (names)
+    (maphash (lambda (k _) (push k names)) tr--tours)
+    (completing-read (or prompt "Tour: ")
+                     (sort names #'string<) nil t)))
+
+(defun tr--register-tour (tour)
+  "Register TOUR in `tr--tours' under its :name, replacing any namesake."
+  (puthash (plist-get tour :name) tour tr--tours)
+  tour)
+
+(defun tr--stops (name)
+  "Return the stop list of the tour named NAME."
+  (plist-get (gethash name tr--tours) :stops))
+
+(defun tr--start-index (name start)
+  "Translate START (1-based number, label, or nil) into an index for NAME."
+  (let ((stops (tr--stops name)))
+    (cond ((null start) 0)
+          ((integerp start)
+           (max 0 (min (1- start) (1- (length stops)))))
+          ((stringp start)
+           (or (let ((i 0) found)
+                 (dolist (s stops found)
+                   (when (equal (plist-get s :label) start) (setq found i))
+                   (setq i (1+ i))))
+               0))
+          (t 0))))
+
+(defun tr--tour-annotation (name)
+  "Return a right-hand annotation for the tour named NAME."
+  (let ((tour (gethash name tr--tours)))
+    (cond ((null tour) "  (undefined)")
+          (t (let ((n (length (plist-get tour :stops))))
+               (format "  %d stop%s" n (if (= n 1) "" "s")))))))
+
+(defun tr--menu-read (nodes)
+  "Read one choice from the menu stack NODES, whose car is the current level."
+  (let* ((up (cdr nodes))
+         (entries (tr--menu-entries (car nodes)))
+         (table (if up
+                    (cons (cons ".." (cons 'up nil)) entries)
+                  entries))
+         (annot (lambda (cand)
+                  (let ((cell (cdr (assoc cand table))))
+                    (pcase cell
+                      (`(tour . ,name) (tr--tour-annotation name))
+                      (`(group . ,kids)
+                       (format "  %d entr%s" (length kids)
+                               (if (= 1 (length kids)) "y" "ies")))
+                      (_ ""))))))
+    (cdr (assoc (completing-read
+                 (if up "Tour (.. goes up): " "Tour: ")
+                 (lambda (str pred action)
+                   (if (eq action 'metadata)
+                       `(metadata (category . tr-tour)
+                                  (annotation-function . ,annot))
+                     (complete-with-action action table str pred)))
+                 nil t)
+                table))))
 
 (defun tr--up-one ()
   "Pop the innermost frame.  Return non-nil if a parent tour remains."
@@ -463,33 +335,6 @@ STOPS is a list of (LABEL . FORM) pairs, read until the first keyword."
                         (list (list :label label :form form)))))
     (tr--register-tour (plist-put tour :stops stops))
     (message "Added stop to tour %s" name)))
-
-;;;; Buffer tours
-
-(defun tr-back-tour ()
-  "Go up one level of nesting and show the parent tour's stop menu."
-  (interactive)
-  (unless (cdr tr--stack) (user-error "Already at the outermost tour"))
-  (tr--up-one)
-  (tr-pick-stop))
-
-(defun tr-begin-tour (tour &optional start &rest path)
-  "Start TOUR at START; PATH descends into nested tours in order.
-TOUR is a tour plist or a registered name.  START is a 1-based index or a
-stop label.  Each element of PATH is a sub-tour name, or a (NAME . INDEX)
-cons giving a 0-based index.  Returns the index the outermost frame is on."
-  (let ((name (if (stringp tour) tour (plist-get tour :name))))
-    (unless (tr--stops name) (user-error "No such tour: %s" name))
-    (setq tr--origin (list (current-buffer) (point))
-          tr--stack (list (cons name (tr--start-index name start)))
-          tr--current-tour name)
-    (dolist (step path)
-      (push (cons (if (consp step) (car step) step)
-                  (if (consp step) (cdr step) 0))
-            tr--stack)
-      (setq tr--current-tour (caar tr--stack)))
-    (tr--run-current-stop)
-    (cdr (car tr--stack))))
 
 (defun tr-buffer-list-abort ()
   "Abandon the list being edited."
@@ -536,26 +381,23 @@ cons giving a 0-based index.  Returns the index the outermost frame is on."
 \\{tr-buffer-list-mode-map}"
   (setq truncate-lines t))
 
-(defvar tr-buffer-list-mode-map
-  (let ((map (make-sparse-keymap)))
-    (set-keymap-parent map special-mode-map)
-    (define-key map "a" #'tr-buffer-list-add-buffer)
-    (define-key map "f" #'tr-buffer-list-add-file)
-    (define-key map "d" #'tr-buffer-list-delete)
-    (define-key map "n" #'tr-buffer-list-next)
-    (define-key map "p" #'tr-buffer-list-prev)
-    (define-key map (kbd "<down>") #'tr-buffer-list-next)
-    (define-key map (kbd "<up>") #'tr-buffer-list-prev)
-    (define-key map (kbd "M-n") #'tr-buffer-list-move-down)
-    (define-key map (kbd "M-p") #'tr-buffer-list-move-up)
-    (define-key map (kbd "S-<down>") #'tr-buffer-list-move-down)
-    (define-key map (kbd "S-<up>") #'tr-buffer-list-move-up)
-    (define-key map (kbd "RET") #'tr-buffer-list-finish)
-    (define-key map (kbd "C-c C-c") #'tr-buffer-list-finish)
-    (define-key map "q" #'tr-buffer-list-abort)
-    (define-key map (kbd "C-c C-k") #'tr-buffer-list-abort)
-    map)
-  "Keymap for `tr-buffer-list-mode'.")
+(defun tr--buffer-list-edit (&optional initial)
+  "Edit a list of buffer specs.  Return the list, or nil if aborted."
+  (let ((buf (get-buffer-create "*Tour Buffers*")))
+    (with-current-buffer buf
+      (tr-buffer-list-mode)
+      (setq tr--edit-specs (copy-sequence initial)
+            tr--edit-index 0
+            tr--edit-result nil
+            tr--edit-done nil)
+      (tr--buffer-list-render))
+    (pop-to-buffer buf)
+    (unwind-protect
+        (progn
+          (recursive-edit)
+          (with-current-buffer buf
+            (and tr--edit-done tr--edit-result)))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
 
 (defun tr-buffer-list-move-down ()
   "Move the selected entry one place down."
@@ -589,6 +431,27 @@ cons giving a 0-based index.  Returns the index the outermost frame is on."
     (setq tr--edit-index (1- tr--edit-index))
     (tr--buffer-list-render)))
 
+(defvar tr-buffer-list-mode-map
+  (let ((map (make-sparse-keymap)))
+    (set-keymap-parent map special-mode-map)
+    (define-key map "a" #'tr-buffer-list-add-buffer)
+    (define-key map "f" #'tr-buffer-list-add-file)
+    (define-key map "d" #'tr-buffer-list-delete)
+    (define-key map "n" #'tr-buffer-list-next)
+    (define-key map "p" #'tr-buffer-list-prev)
+    (define-key map (kbd "<down>") #'tr-buffer-list-next)
+    (define-key map (kbd "<up>") #'tr-buffer-list-prev)
+    (define-key map (kbd "M-n") #'tr-buffer-list-move-down)
+    (define-key map (kbd "M-p") #'tr-buffer-list-move-up)
+    (define-key map (kbd "S-<down>") #'tr-buffer-list-move-down)
+    (define-key map (kbd "S-<up>") #'tr-buffer-list-move-up)
+    (define-key map (kbd "RET") #'tr-buffer-list-finish)
+    (define-key map (kbd "C-c C-c") #'tr-buffer-list-finish)
+    (define-key map "q" #'tr-buffer-list-abort)
+    (define-key map (kbd "C-c C-k") #'tr-buffer-list-abort)
+    map)
+  "Keymap for `tr-buffer-list-mode'.")
+
 (defun tr-buffer-tour (name buffers)
   "Register a buffer tour called NAME that visits BUFFERS in order.
 BUFFERS is a list of buffer objects, buffer names, file names, or
@@ -608,7 +471,6 @@ reorder, and \\`C-c C-c' accepts."
                           (list :label (tr--buffer-label spec)
                                 :form (list 'tr-visit-buffer (list 'quote spec))))
                         buffers))))
-
 
 (defun tr-commit-tour ()
   "Register the tour plist in the current `tr-edit-tour' buffer."
@@ -646,6 +508,106 @@ reorder, and \\`C-c C-c' accepts."
         tr--current-tour nil
         tr--origin nil))
 
+(defcustom tr-menu-show-unlisted t
+  "When non-nil, add an \"Other tours\" group for tours missing from `tr-tour-menu'."
+  :type 'boolean)
+
+(defun tr-nest-tour (parent child &optional index)
+  "Insert into tour PARENT a stop that takes tour CHILD, at INDEX.
+With no INDEX the stop goes at the end."
+  (interactive (list (tr--read-tour-name "Parent tour: ")
+                     (tr--read-tour-name "Sub-tour: ")
+                     nil))
+  (let ((p (gethash parent tr--tours))
+        (c (gethash child tr--tours)))
+    (unless p (user-error "No such tour: %s" parent))
+    (unless c (user-error "No such tour: %s" child))
+    (let* ((stop (list :label child :form (list 'quote c)))
+           (stops (if index
+                      (tr--insert-at (plist-get p :stops) index stop)
+                    (append (plist-get p :stops) (list stop)))))
+      (tr--register-tour (plist-put p :stops stops))
+      parent)))
+
+(defmacro tr-plan-tour (&rest args)
+  "Register a tour built from alternating label strings and action forms.
+Keywords at the end:
+
+  :name      Name for the tour; defaults to a hash of the stop data.
+  :on-error  Default error policy for the tour's stops.
+
+Returns the tour plist.  Action forms are not evaluated now; a bare
+`tr-plan-tour' action is planned now and stored as data."
+  (declare (indent 0) (debug (&rest form)))
+  (let* ((split (tr--split-stops args))
+         (stops (car split))
+         (rest  (cdr split))
+         (hash  (substring (secure-hash 'sha1 (prin1-to-string stops)) 0 8)))
+    `(tr--register-tour
+      (list :name (or ,(plist-get rest :name) ,hash)
+            :on-error ,(plist-get rest :on-error)
+            :stops (list ,@(mapcar #'tr--stop-form stops))))))
+
+(defcustom tr-preview-open-files nil
+  "When non-nil, attempt to visit files to produce stop previews.
+Previews never run a stop's body; this only controls whether an unvisited
+file may be read to show its contents."
+  :type 'boolean)
+
+(defun tr--preview-spec-target (spec)
+  "Return (BUFFER . POSITION) for buffer SPEC, or a string explaining why not."
+  (let* ((what (if (consp spec) (car spec) spec))
+         (pos (and (consp spec) (cdr spec)))
+         (buf (cond ((bufferp what) what)
+                    ((get-buffer what))
+                    ((and tr-preview-open-files
+                          (stringp what)
+                          (file-readable-p what))
+                     (find-file-noselect what)))))
+    (if buf
+        (cons buf (or pos 1))
+      (format "%s -- not visited yet" what))))
+
+(defcustom tr-preview-open-files nil
+  "When non-nil, attempt to visit files to produce stop previews.
+Previews never run a stop's body; this only controls whether an unvisited
+file may be read to show its contents."
+  :type 'boolean)
+
+(defun tr-raise-tour (name)
+  "Inline the stops of tour NAME wherever another tour nests it.
+Only nesting stops that hold the sub-tour as data are recognised, i.e.
+those made by a bare `tr-plan-tour' action or by `tr-nest-tour'."
+  (interactive (list (tr--read-tour-name)))
+  (let ((child (gethash name tr--tours))
+        changed)
+    (unless child (user-error "No such tour: %s" name))
+    (maphash (lambda (pname tour)
+               (let ((new (tr--raise-stops (plist-get tour :stops) child)))
+                 (unless (eq new (plist-get tour :stops))
+                   (push (plist-put (copy-sequence tour) :stops new) changed))))
+             tr--tours)
+    (if (null changed)
+        (user-error "No tour nests %s" name)
+      (mapc #'tr--register-tour changed)
+      (message "Raised %s into %d tour(s)" name (length changed)))))
+
+(defmacro tr-stop (label form &rest kw)
+  "Build a single stop plist labelled LABEL running FORM.
+KW may hold :on-error."
+  (declare (indent 2))
+  `(list :label ,label :form ',form :on-error ,(plist-get kw :on-error)))
+
+(defcustom tr-tour-directory (expand-file-name "touring/" user-emacs-directory)
+  "Where `tr-save-tour' writes tour files."
+  :type 'directory)
+
+(defun tr--tour-file (name)
+  "Return the file `tr-save-tour' uses for the tour named NAME."
+  (expand-file-name
+   (concat (replace-regexp-in-string "[^[:alnum:]-]" "_" name) ".eld")
+   tr-tour-directory))
+
 ;;;; Editing a buffer list
 
 (defun tr-load-tours ()
@@ -666,28 +628,216 @@ reorder, and \\`C-c C-c' accepts."
                                 (format "Cannot read %s: %s"
                                         file (error-message-string err)))))
       tr--tours)))
-(defvar-local tr--edit-index 0 "Index of the selected spec.")
-(defcustom tr-menu-show-unlisted t
-  "When non-nil, add an \"Other tours\" group for tours missing from `tr-tour-menu'."
-  :type 'boolean)
-(defvar-local tr--edit-done nil "Non-nil once the editor was accepted.")
 
-(defun tr-nest-tour (parent child &optional index)
-  "Insert into tour PARENT a stop that takes tour CHILD, at INDEX.
-With no INDEX the stop goes at the end."
-  (interactive (list (tr--read-tour-name "Parent tour: ")
-                     (tr--read-tour-name "Sub-tour: ")
+(defun tr-remove-tour (name)
+  "Remove the tour named NAME from the registry and, if it exists, its file."
+  (interactive (list (tr--read-tour-name)))
+  (unless (gethash name tr--tours) (user-error "No such tour: %s" name))
+  (remhash name tr--tours)
+  (let ((file (tr--tour-file name)))
+    (when (and (file-exists-p file)
+               (yes-or-no-p (format "Delete %s too? " file)))
+      (delete-file file)))
+  (message "Removed tour %s" name))
+
+(defcustom tr-tour-menu nil
+  "Hierarchical menu used by `tr-pick-tour'.
+Each entry is a tour name (string) or (LABEL . CHILDREN).  When nil, all
+registered tours are offered flat."
+  :type '(repeat (choice (string :tag "Tour")
+                         (cons :tag "Group" string (repeat sexp)))))
+
+(defun tr--menu-root ()
+  "Return the top level of the tour menu."
+  (let (all)
+    (maphash (lambda (k _) (push k all)) tr--tours)
+    (setq all (sort all #'string<))
+    (cond
+     ((null tr-tour-menu) all)
+     (t
+      (let ((others (when tr-menu-show-unlisted
+                      (let ((listed (tr--listed tr-tour-menu)))
+                        (seq-remove (lambda (k) (member k listed)) all)))))
+        (append tr-tour-menu
+                (and others (list (cons "Other tours" others)))))))))
+
+(defun tr-pick-tour ()
+  "Read a tour name from the hierarchical menu, going up and down freely."
+  (interactive)
+  (unless (> (hash-table-count tr--tours) 0) (user-error "No tours defined"))
+  (let ((nodes (list (tr--menu-root))))
+    (catch 'tr-picked
+      (while t
+        (pcase (tr--menu-read nodes)
+          (`(up . ,_) (pop nodes))
+          (`(group . ,kids) (push kids nodes))
+          (`(tour . ,name) (throw 'tr-picked name))
+          (_ (throw 'tr-picked nil)))))))
+
+(defun tr-visit-buffer (spec)
+  "Switch to SPEC, visiting it first if needed.
+SPEC is a buffer, a buffer name, a file name, or (BUFFER-OR-FILE . POSITION)."
+  (let* ((pos (and (consp spec) (cdr spec)))
+         (what (if (consp spec) (car spec) spec))
+         (buffer (cond ((bufferp what) what)
+                       ((get-buffer what))
+                       (t (find-file-noselect what)))))
+    (switch-to-buffer buffer)
+    (when pos (goto-char (min pos (point-max))))))
+
+(defun tr--preview-target (stop)
+  "Return a preview for STOP: (BUFFER . POSITION) or a string.
+Calls STOP's :preview function if given; otherwise recognises visit-shaped
+forms.  Never evaluates STOP's body."
+  (let ((custom (plist-get stop :preview))
+        (form (plist-get stop :form)))
+    (cond
+     ((functionp custom) (funcall custom stop))
+     ((pcase form
+        (`(tr-visit-buffer (quote ,spec)) (tr--preview-spec-target spec))
+        (`(find-file ,(and (pred stringp) file))
+         (tr--preview-spec-target file))
+        (`(switch-to-buffer ,(and (pred stringp) name))
+         (tr--preview-spec-target name))
+        (_ nil)))
+     (t (concat "Will run:\n\n" (pp-to-string form))))))
+
+(defun tr--preview-update ()
+  "Preview the stop belonging to the current completion candidate.
+Never signals, so `safe_run_hooks' cannot drop it from `post-command-hook'."
+  (ignore-errors
+    (let* ((cand (tr--preview-candidate))
+           (cell (and cand (cdr (assoc cand tr--preview-table)))))
+      (when (eq (car-safe cell) 'stop)
+        (tr--preview-show (tr--preview-target (cadr cell)))))))
+
+(defun tr--preview-setup ()
+  (add-hook 'post-command-hook #'tr--preview-update 90 t)
+  (tr--preview-update))
+
+(defun tr--preview-update ()
+  "Preview the stop belonging to the current completion candidate."
+  (let* ((cand (tr--preview-candidate))
+         (cell (and cand (cdr (assoc cand tr--preview-table)))))
+    (when (eq (car-safe cell) 'stop)
+      (tr--preview-show (tr--preview-target (cadr cell))))))
+
+(defun tr-write-tour (&optional tour file)
+  "Write TOUR (default: the current tour) to FILE, prompting for FILE."
+  (interactive (list (gethash (or tr--current-tour (tr--read-tour-name))
+                              tr--tours)
                      nil))
-  (let ((p (gethash parent tr--tours))
-        (c (gethash child tr--tours)))
-    (unless p (user-error "No such tour: %s" parent))
-    (unless c (user-error "No such tour: %s" child))
-    (let* ((stop (list :label child :form (list 'quote c)))
-           (stops (if index
-                      (tr--insert-at (plist-get p :stops) index stop)
-                    (append (plist-get p :stops) (list stop)))))
-      (tr--register-tour (plist-put p :stops stops))
-      parent)))
+  (unless (tr--tour-p tour) (user-error "No tour to write"))
+  (let ((file (or file
+                  (read-file-name "Write tour to: " tr-tour-directory nil nil
+                                  (concat (plist-get tour :name) ".eld")))))
+    (with-temp-file file
+      (insert ";; -*- mode: emacs-lisp; -*-\n")
+      (pp tour (current-buffer)))
+    file))
+
+(defun tr-save-tour (name)
+  "Write the tour named NAME into `tr-tour-directory'."
+  (interactive (list (tr--read-tour-name)))
+  (let ((tour (gethash name tr--tours)))
+    (unless tour (user-error "No such tour: %s" name))
+    (make-directory tr-tour-directory t)
+    (tr-write-tour tour (tr--tour-file name))
+    (message "Saved tour %s" name)))
+
+(defun tr--descend (name &optional index)
+  "Push a frame for the tour named NAME at INDEX (default 0) and run it."
+  (unless (tr--stops name) (user-error "No such tour: %s" name))
+  (push (cons name (or index 0)) tr--stack)
+  (setq tr--current-tour name)
+  (tr--run-current-stop))
+
+;;;; Defining tours
+
+(defun tr--leave-tour ()
+  "Finish the innermost tour and resume the parent after the spawning stop."
+  (if (tr--up-one)
+      (progn
+        (setcdr (car tr--stack) (1+ (cdar tr--stack)))
+        (tr--run-current-stop))
+    (tr-end-tour)))
+
+(defun tr--prompt-error (stop err)
+  "Ask what to do about ERR raised by STOP, honouring STOP's :on-error."
+  (let* ((policy (or (plist-get stop :on-error) 'ask))
+         (choice (if (eq policy 'ask)
+                     (car (read-multiple-choice
+                           (format "Stop %S failed: %s"
+                                   (plist-get stop :label)
+                                   (error-message-string err))
+                           '((?s "skip") (?r "retry") (?a "abort"))))
+                   policy)))
+    (pcase choice
+      ((or 'skip ?s) nil)
+      ((or 'retry ?r) (tr--run-stop stop))
+      ((or 'abort ?a) (signal (car err) (cdr err)))
+      (_ nil))))
+
+(defun tr--rewind-deep ()
+  "Rewind the innermost tour, and any sub-tour its run enters, to the end."
+  (let ((depth 0) (more t))
+    (while (and more tr--stack (< depth tr--max-back-depth))
+      (setq depth (1+ depth))
+      (let ((last (1- (length (tr--stops (caar tr--stack))))))
+        (if (< last 0)
+            (setq more nil)
+          (let ((frames (length tr--stack)))
+            (tr--run-at last)
+            (setq more (> (length tr--stack) frames))))))))
+
+(defun tr--run-at (index)
+  "Position the innermost frame at INDEX and run that stop."
+  (setcdr (car tr--stack) index)
+  (tr--run-current-stop))
+
+(defun tr--run-current-stop ()
+  "Run the innermost frame's stop, descending into it if it yields a tour."
+  (when tr--stack
+    (let* ((frame (car tr--stack))
+           (stops (tr--stops (car frame))))
+      (if (>= (cdr frame) (length stops))
+          (tr--leave-tour)
+        (let ((value (tr--run-stop (nth (cdr frame) stops))))
+          (when (tr--tour-p value)
+            (tr--descend (plist-get value :name) 0)))))))
+
+(defun tr--run-stop (stop)
+  "Evaluate STOP's form and return its value, prompting on error."
+  (condition-case err
+      (eval (plist-get stop :form) t)
+    (error (tr--prompt-error stop err))))
+
+;;;; Buffer tours
+
+(defun tr-back-tour ()
+  "Go up one level of nesting and show the parent tour's stop menu."
+  (interactive)
+  (unless (cdr tr--stack) (user-error "Already at the outermost tour"))
+  (tr--up-one)
+  (tr-pick-stop))
+
+(defun tr-begin-tour (tour &optional start &rest path)
+  "Start TOUR at START; PATH descends into nested tours in order.
+TOUR is a tour plist or a registered name.  START is a 1-based index or a
+stop label.  Each element of PATH is a sub-tour name, or a (NAME . INDEX)
+cons giving a 0-based index.  Returns the index the outermost frame is on."
+  (let ((name (if (stringp tour) tour (plist-get tour :name))))
+    (unless (tr--stops name) (user-error "No such tour: %s" name))
+    (setq tr--origin (list (current-buffer) (point))
+          tr--stack (list (cons name (tr--start-index name start)))
+          tr--current-tour name)
+    (dolist (step path)
+      (push (cons (if (consp step) (car step) step)
+                  (if (consp step) (cdr step) 0))
+            tr--stack)
+      (setq tr--current-tour (caar tr--stack)))
+    (tr--run-current-stop)
+    (cdr (car tr--stack))))
 
 (defun tr-next-stop ()
   "Move to the next stop, leaving a finished sub-tour for its parent's next."
@@ -742,38 +892,6 @@ already at the outermost level.  Highlights preview in a side window."
             (tr--run-at (1- (caddr cell)))
             (throw 'tr-pick-stop-done nil)))))))
 
-(defun tr-pick-tour ()
-  "Read a tour name from the hierarchical menu, going up and down freely."
-  (interactive)
-  (unless (> (hash-table-count tr--tours) 0) (user-error "No tours defined"))
-  (let ((nodes (list (tr--menu-root))))
-    (catch 'tr-picked
-      (while t
-        (pcase (tr--menu-read nodes)
-          (`(up . ,_) (pop nodes))
-          (`(group . ,kids) (push kids nodes))
-          (`(tour . ,name) (throw 'tr-picked name))
-          (_ (throw 'tr-picked nil)))))))
-
-(defmacro tr-plan-tour (&rest args)
-  "Register a tour built from alternating label strings and action forms.
-Keywords at the end:
-
-  :name      Name for the tour; defaults to a hash of the stop data.
-  :on-error  Default error policy for the tour's stops.
-
-Returns the tour plist.  Action forms are not evaluated now; a bare
-`tr-plan-tour' action is planned now and stored as data."
-  (declare (indent 0) (debug (&rest form)))
-  (let* ((split (tr--split-stops args))
-         (stops (car split))
-         (rest  (cdr split))
-         (hash  (substring (secure-hash 'sha1 (prin1-to-string stops)) 0 8)))
-    `(tr--register-tour
-      (list :name (or ,(plist-get rest :name) ,hash)
-            :on-error ,(plist-get rest :on-error)
-            :stops (list ,@(mapcar #'tr--stop-form stops))))))
-
 (defun tr-prev-stop ()
   "Move to the previous stop, walking backwards through the whole tree.
 Re-runs the previous stop's body; a sub-tour it enters is positioned at its
@@ -792,104 +910,10 @@ deepest last stop rather than at its first."
       (tr--run-at (1- (cdr (car tr--stack))))
       (tr--rewind-deep)))))
 
-(defcustom tr-preview-open-files nil
-  "When non-nil, attempt to visit files to produce stop previews.
-Previews never run a stop's body; this only controls whether an unvisited
-file may be read to show its contents."
-  :type 'boolean)
-(defconst tr--preview-param 'tr-preview
-  "Window parameter marking the preview side window.")
-
-(defcustom tr-preview-open-files nil
-  "When non-nil, attempt to visit files to produce stop previews.
-Previews never run a stop's body; this only controls whether an unvisited
-file may be read to show its contents."
-  :type 'boolean)
-
-(defun tr-raise-tour (name)
-  "Inline the stops of tour NAME wherever another tour nests it.
-Only nesting stops that hold the sub-tour as data are recognised, i.e.
-those made by a bare `tr-plan-tour' action or by `tr-nest-tour'."
-  (interactive (list (tr--read-tour-name)))
-  (let ((child (gethash name tr--tours))
-        changed)
-    (unless child (user-error "No such tour: %s" name))
-    (maphash (lambda (pname tour)
-               (let ((new (tr--raise-stops (plist-get tour :stops) child)))
-                 (unless (eq new (plist-get tour :stops))
-                   (push (plist-put (copy-sequence tour) :stops new) changed))))
-             tr--tours)
-    (if (null changed)
-        (user-error "No tour nests %s" name)
-      (mapc #'tr--register-tour changed)
-      (message "Raised %s into %d tour(s)" name (length changed)))))
-
-(defun tr-remove-tour (name)
-  "Remove the tour named NAME from the registry and, if it exists, its file."
-  (interactive (list (tr--read-tour-name)))
-  (unless (gethash name tr--tours) (user-error "No such tour: %s" name))
-  (remhash name tr--tours)
-  (let ((file (tr--tour-file name)))
-    (when (and (file-exists-p file)
-               (yes-or-no-p (format "Delete %s too? " file)))
-      (delete-file file)))
-  (message "Removed tour %s" name))
-
-(defun tr-save-tour (name)
-  "Write the tour named NAME into `tr-tour-directory'."
-  (interactive (list (tr--read-tour-name)))
-  (let ((tour (gethash name tr--tours)))
-    (unless tour (user-error "No such tour: %s" name))
-    (make-directory tr-tour-directory t)
-    (tr-write-tour tour (tr--tour-file name))
-    (message "Saved tour %s" name)))
-
-(defmacro tr-stop (label form &rest kw)
-  "Build a single stop plist labelled LABEL running FORM.
-KW may hold :on-error."
-  (declare (indent 2))
-  `(list :label ,label :form ',form :on-error ,(plist-get kw :on-error)))
-
 (defun tr-take-tour (&optional tour start)
   "Choose a tour from the menu and start it, optionally at START.
 START comes from the prefix argument as a 1-based stop number."
   (interactive (list (tr-pick-tour) current-prefix-arg))
   (tr-begin-tour (or tour (tr-pick-tour)) start))
-
-(defcustom tr-tour-directory (expand-file-name "touring/" user-emacs-directory)
-  "Where `tr-save-tour' writes tour files."
-  :type 'directory)
-
-(defcustom tr-tour-menu nil
-  "Hierarchical menu used by `tr-pick-tour'.
-Each entry is a tour name (string) or (LABEL . CHILDREN).  When nil, all
-registered tours are offered flat."
-  :type '(repeat (choice (string :tag "Tour")
-                         (cons :tag "Group" string (repeat sexp)))))
-
-(defun tr-visit-buffer (spec)
-  "Switch to SPEC, visiting it first if needed.
-SPEC is a buffer, a buffer name, a file name, or (BUFFER-OR-FILE . POSITION)."
-  (let* ((pos (and (consp spec) (cdr spec)))
-         (what (if (consp spec) (car spec) spec))
-         (buffer (cond ((bufferp what) what)
-                       ((get-buffer what))
-                       (t (find-file-noselect what)))))
-    (switch-to-buffer buffer)
-    (when pos (goto-char (min pos (point-max))))))
-
-(defun tr-write-tour (&optional tour file)
-  "Write TOUR (default: the current tour) to FILE, prompting for FILE."
-  (interactive (list (gethash (or tr--current-tour (tr--read-tour-name))
-                              tr--tours)
-                     nil))
-  (unless (tr--tour-p tour) (user-error "No tour to write"))
-  (let ((file (or file
-                  (read-file-name "Write tour to: " tr-tour-directory nil nil
-                                  (concat (plist-get tour :name) ".eld")))))
-    (with-temp-file file
-      (insert ";; -*- mode: emacs-lisp; -*-\n")
-      (pp tour (current-buffer)))
-    file))
 
 (provide 'touring)
