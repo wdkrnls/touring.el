@@ -181,36 +181,19 @@
         (t (minibuffer-contents-no-properties))))
 
 (defun tr--preview-setup ()
-  "Arrange for live previews inside the minibuffer."
   (add-hook 'post-command-hook #'tr--preview-update 90 t)
-  (add-hook 'minibuffer-exit-hook #'tr--preview-teardown nil t)
-  (tr--preview-update))          ; preview the initial candidate at once
+  (tr--preview-update))
 
-(defun tr--preview-setup ()
-  "Arrange for live previews inside the minibuffer."
-  (add-hook 'post-command-hook #'tr--preview-update nil t)
-  (add-hook 'minibuffer-exit-hook #'tr--preview-teardown nil t))
-
-(defun tr--preview-show (target)
-  "Display TARGET, a (BUFFER . POSITION) cons or a string, in the preview window.
-The window is reused, never duplicated."
+(defun tr--preview-show (target)          ; no with-selected-window anywhere
   (when target
-    (let ((win (tr--preview-window-get)))
-      (if (consp target)
-          (progn
-            (set-window-buffer win (car target))
-            (with-selected-window win
-              (goto-char (min (cdr target) (point-max)))
-              (recenter 0)))
-        (let ((buf (get-buffer-create " *tr-preview*")))
-          (with-current-buffer buf
-            (let ((inhibit-read-only t))
-              (erase-buffer)
-              (insert target)))
-          (set-window-buffer win buf)
-          (with-selected-window win
-            (goto-char (point-min))
-            (set-window-start win (point-min))))))))
+    (let* ((win (tr--preview-window-get))
+           (buf (if (consp target) (car target) (get-buffer-create " *tr-preview*")))
+           (pos (if (consp target) (cdr target) (point-min))))
+      (unless (consp target)
+        (with-current-buffer buf
+          (let ((inhibit-read-only t)) (erase-buffer) (insert target))))
+      (set-window-buffer win buf)
+      (set-window-point win (min pos (with-current-buffer buf (point-max)))))))
 
 (defun tr--preview-spec-target (spec)
   "Return (BUFFER . POSITION) for buffer SPEC, or a string explaining why not."
@@ -271,8 +254,6 @@ Never signals, so `safe_run_hooks' cannot drop it from `post-command-hook'."
 
 (defvar tr--preview-window nil "Window showing the current stop preview.")
 
-(defvar tr--preview-window nil "The preview side window, if live.")
-
 (defun tr--preview-window-get ()
   "Return the preview side window, creating it only if none exists."
   (or (and tr--preview-window (window-live-p tr--preview-window)
@@ -284,6 +265,16 @@ Never signals, so `safe_run_hooks' cannot drop it from `post-command-hook'."
                  (get-buffer-create " *tr-preview*")
                  '((side . right)
                    (window-width . 0.4)
+                   (window-parameters . ((tr-preview . t)))))))))
+
+(defun tr--preview-window-get ()
+  (or (and tr--preview-window (window-live-p tr--preview-window) tr--preview-window)
+      (setq tr--preview-window
+            (or (get-window-with-predicate
+                 (lambda (w) (window-parameter w tr--preview-param)))
+                (display-buffer-in-side-window
+                 (get-buffer-create " *tr-preview*")
+                 '((side . right) (window-width . 0.4)
                    (window-parameters . ((tr-preview . t)))))))))
 
 (defun tr--prompt-error (stop err)
