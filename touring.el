@@ -13,6 +13,9 @@
 ;; where FORM is data that is `eval'ed when the stop runs.  Because FORM is
 ;; ordinary data, tours print, read and edit as plain sexps.
 ;;
+;; Stop bodies are evaluated in a null lexical environment, so they can see
+;; special variables (defvar, defcustom) but not `let' bindings.
+;;
 ;; Tours nest: when a stop's form evaluates to a tour plist the tour is
 ;; entered at its first stop.  `tr-plan-tour' plans a bare nested
 ;; `tr-plan-tour' action eagerly and stores the resulting plist as data, so
@@ -46,6 +49,15 @@
 
 (defconst tr--plan-tour-head 'tr-plan-tour
   "Head symbol of a nested tour-planning form, for `tr--eager-p'.")
+
+(defcustom tr-error-policy 'ask
+  "What to do when a stop signals an error.
+One of `ask', `skip', `retry' or `abort'.  A stop's own `:on-error' wins,
+then its tour's `:on-error', then this."
+  :type '(choice (const :tag "Ask" ask)
+                 (const :tag "Skip the stop" skip)
+                 (const :tag "Retry the stop" retry)
+                 (const :tag "Abort the tour" abort)))
 
 (defcustom tr-tour-directory (expand-file-name "touring/" user-emacs-directory)
   "Where `tr-save-tour' writes tour files."
@@ -147,9 +159,17 @@ file may be read in order to show its contents."
 
 ;;;; Running stops
 
+(defun tr--error-policy (stop)
+  "Return the policy to apply when STOP fails.
+The stop's `:on-error', then its tour's, then `tr-error-policy'."
+  (or (plist-get stop :on-error)
+      (let ((tour (and tr--stack (gethash (caar tr--stack) tr--tours))))
+        (and tour (plist-get tour :on-error)))
+      tr-error-policy))
+
 (defun tr--error-choice (stop err)
   "Return `skip', `retry' or `abort' for ERR raised by STOP."
-  (let ((policy (or (plist-get stop :on-error) 'ask)))
+  (let ((policy (tr--error-policy stop)))
     (if (eq policy 'ask)
         (pcase (car (read-multiple-choice
                      (format "Stop %S failed: %s"
@@ -160,7 +180,7 @@ file may be read in order to show its contents."
       policy)))
 
 (defun tr--run-stop (stop)
-  "Evaluate STOP's form and return its value, honouring its :on-error."
+  "Evaluate STOP's form and return its value, honouring the error policy."
   (let (value done)
     (while (not done)
       (condition-case err
@@ -197,13 +217,20 @@ whole tree is done, in which case the tour is ended.  Returns that value."
   (setcdr (car tr--stack) index)
   (tr--run-current-stop))
 
-(defun tr--rewind-deep ()
-  "Rewind the innermost tour, and any sub-tour its run enters, to the end."
-  (let ((depth 0) (more t))
-    (while (and more tr--stack (< depth tr--max-back-depth))
-      (setq depth (1+ depth))
-      (let ((last (1- (length (tr--stops (caar tr--stack))))))
-        (if (< last 0)
+(defun tr--rewind-deep (depth)
+  "Rewind tours entered below stack DEPTH to their deepest last stop.
+DEPTH is the stack height recorded before the run that may have descended,
+so stops of the frame that was positioned by that run are never re-run.
+Does nothing when the run entered no sub-tour."
+  (let ((guard 0)
+        (more t))
+    (while (and more tr--stack
+                (> (length tr--stack) depth)
+                (< guard tr--max-back-depth))
+      (setq guard (1+ guard))
+      (let* ((frame (car tr--stack))
+             (last (1- (length (tr--stops (car frame))))))
+        (if (or (< last 0) (<= last (cdr frame)))
             (setq more nil)
           (let ((frames (length tr--stack)))
             (tr--run-at last)
@@ -217,21 +244,24 @@ whole tree is done, in which case the tour is ended.  Returns that value."
 
 (defun tr-prev-stop ()
   "Move to the previous stop, walking backwards through the whole tree.
-Re-runs the previous stop's body; a sub-tour it enters is positioned at its
-deepest last stop rather than at its first."
+Re-runs the previous stop's body; a sub-tour entered by that run is left on
+its deepest last stop rather than its first."
   (interactive)
   (unless tr--stack (user-error "No tour in progress"))
   (let ((frame (car tr--stack)))
     (cond
      ((> (cdr frame) 0)
-      (tr--run-at (1- (cdr frame))))
+      (let ((depth (length tr--stack)))
+        (tr--run-at (1- (cdr frame)))
+        (tr--rewind-deep depth)))
      ((or (null (cdr tr--stack))
           (<= (cdr (cadr tr--stack)) 0))
       (message "Already at the first stop"))
      (t
       (tr--up-one)
-      (tr--run-at (1- (cdr (car tr--stack))))
-      (tr--rewind-deep)))))
+      (let ((depth (length tr--stack)))
+        (tr--run-at (1- (cdr (car tr--stack))))
+        (tr--rewind-deep depth))))))
 
 ;;;; Previews
 
@@ -309,17 +339,18 @@ Never selects a window, so it is safe to call from the minibuffer."
   "Return a preview for STOP: a (BUFFER . POSITION) cons or a string.
 Calls the stop's `:preview' function if present, else recognises
 visit-shaped forms.  Never evaluates the stop's body."
-  (let ((custom (plist-get stop :preview))
-        (form (plist-get stop :form)))
+  (let* ((custom (plist-get stop :preview))
+         (form (plist-get stop :form))
+         (hit (pcase form
+                (`(tr-visit-buffer (quote ,spec)) (tr--preview-spec-target spec))
+                (`(find-file ,(and (pred stringp) file))
+                 (tr--preview-spec-target file))
+                (`(switch-to-buffer ,(and (pred stringp) name))
+                 (tr--preview-spec-target name))
+                (_ nil))))
     (cond
      ((functionp custom) (funcall custom stop))
-     ((pcase form
-        (`(tr-visit-buffer (quote ,spec)) (tr--preview-spec-target spec))
-        (`(find-file ,(and (pred stringp) file))
-         (tr--preview-spec-target file))
-        (`(switch-to-buffer ,(and (pred stringp) name))
-         (tr--preview-spec-target name))
-        (_ nil)))
+     (hit hit)
      (t (concat "Will run:\n\n" (pp-to-string form))))))
 
 (defun tr--preview-candidate ()
@@ -524,7 +555,8 @@ START comes from the prefix argument as a 1-based stop number."
 
 (defun tr--split-stops (args)
   "Split ARGS into (STOPS . KEYWORDS).
-STOPS is a list of (LABEL . FORM) pairs, read until the first keyword."
+STOPS is a list of (LABEL . FORM) pairs, read until the first keyword.
+LABEL and FORM are forms; neither is evaluated here."
   (let (stops)
     (while (and args (not (keywordp (car args))))
       (let ((label (pop args)))
@@ -543,7 +575,7 @@ STOPS is a list of (LABEL . FORM) pairs, read until the first keyword."
                   `(quote ,(cdr pair)))))
 
 (defmacro tr-plan-tour (&rest args)
-  "Register a tour built from alternating label strings and action forms.
+  "Register a tour built from alternating label forms and action forms.
 Keywords at the end:
 
   :name      Name for the tour; defaults to a hash of the stop data.
