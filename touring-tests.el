@@ -909,5 +909,75 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
         (should (null tr--current-tour))
         (should (null tr--origin))))))
 
+(ert-deftest tr-pick-stop-hides-the-end-entry-when-asked ()
+  (tr-test-with-tours
+    (let ((tr-pick-stop-show-end nil))
+      (tr-plan-tour "only" (ignore) :name "T")
+      (tr-begin-tour "T")
+      (let (seen)
+        (tr-test-with-stub completing-read
+            (lambda (_prompt collection &rest _)
+              (setq seen (all-completions "" collection))
+              "only")
+          (tr-pick-stop))
+        (should-not (member ".. (end tour)" seen))))))
+
+(ert-deftest tr-pick-stop-keeps-the-up-entry-when-nested ()
+  (tr-test-with-tours
+    (let ((tr-pick-stop-show-end nil))
+      (tr-plan-tour "a0" (ignore)
+                    "take-b" (tr-plan-tour "b0" (ignore) :name "B")
+                    :name "A")
+      (tr-begin-tour "A" 2)
+      (let (seen)
+        (tr-test-with-stub completing-read
+            (lambda (_prompt collection &rest _)
+              (setq seen (all-completions "" collection))
+              "b0")
+          (tr-pick-stop))
+        (should (member ".. (up to A)" seen))))))
+
+(ert-deftest tr-begin-tour-opens-the-menu-when-asked ()
+  (tr-test-with-tours
+    (let ((tr-begin-in-menu t))
+      (tr-plan-tour "first" (setq tr-test-log (cons 'first tr-test-log))
+                    "second" (setq tr-test-log (cons 'second tr-test-log))
+                    :name "T")
+      (tr-test-with-stub completing-read
+          (lambda (&rest _) "second")
+        (tr-begin-tour "T"))
+      (should (equal tr-test-log '(second)))
+      (should (= 1 (cdr (car tr--stack)))))))
+
+(ert-deftest tr-begin-tour-skips-the-menu-for-an-explicit-start ()
+  (tr-test-with-tours
+    (let ((tr-begin-in-menu t))
+      (tr-plan-tour "first" (setq tr-test-log (cons 'first tr-test-log))
+                    "second" (setq tr-test-log (cons 'second tr-test-log))
+                    :name "T")
+      (tr-begin-tour "T" 2)
+      (should (equal tr-test-log '(second))))))
+
+(ert-deftest tr-begin-tour-honours-a-per-tour-menu-key ()
+  (tr-test-with-tours
+    (let ((tr-begin-in-menu nil))
+      (tr--register-tour (list :name "M" :menu t
+                               :stops (list (list :label "s0"
+                                                  :form '(setq tr-test-log
+                                                               (cons 's0 tr-test-log))))))
+      (tr-test-with-stub completing-read
+          (lambda (&rest _) "s0")
+        (tr-begin-tour "M"))
+      (should (equal tr-test-log '(s0))))))
+
+(ert-deftest tr-buffer-tour-marks-its-tours-for-a-menu ()
+  (tr-test-with-tours
+    (let ((tr-buffer-tour-menus t))
+      (tr-buffer-tour "Files" '("/tmp/a.el"))
+      (should (plist-get (gethash "Files" tr--tours) :menu)))
+    (let ((tr-buffer-tour-menus nil))
+      (tr-buffer-tour "Files" '("/tmp/a.el"))
+      (should-not (plist-member (gethash "Files" tr--tours) :menu)))))
+
 (provide 'touring-tests)
 ;;; touring-tests.el ends here

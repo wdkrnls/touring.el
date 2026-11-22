@@ -569,6 +569,24 @@ already at the outermost level.  The candidate under point is previewed."
                0))
           (t 0))))
 
+(defcustom tr-begin-in-menu nil
+  "When non-nil, `tr-begin-tour' opens the stop menu instead of running stop 1.
+A tour may override this with a `:menu' key in its plist."
+  :type 'boolean)
+
+(defcustom tr-buffer-tour-menus t
+  "When non-nil, `tr-buffer-tour' marks its tours to start with the stop menu.
+This gives buffer tours the `beframed' feel: you pick a buffer rather than
+being dropped into the first one."
+  :type 'boolean)
+
+(defun tr--menu-on-start-p (name)
+  "Non-nil if starting the tour NAME should open its stop menu."
+  (let ((tour (gethash name tr--tours)))
+    (if (plist-member tour :menu)
+        (plist-get tour :menu)
+      tr-begin-in-menu)))
+
 (defun tr-begin-tour (tour &optional start &rest path)
   "Start TOUR at START; PATH descends into nested tours in order.
 TOUR is a tour plist or a registered name.  START is a 1-based index or a
@@ -585,7 +603,9 @@ cons giving a 0-based index.  Returns the index the outermost frame is on."
                   (if (consp step) (cdr step) 0))
             tr--stack)
       (setq tr--current-tour (caar tr--stack)))
-    (tr--run-current-stop)
+    (if (and (null start) (null path) (tr--menu-on-start-p name))
+        (tr-pick-stop)
+      (tr--run-current-stop))
     (and tr--stack (cdr (car tr--stack)))))
 
 (defun tr-take-tour (&optional tour start)
@@ -992,12 +1012,13 @@ and \\`C-c C-c' accepts."
                    (user-error "No buffers added")))))
   (when (null buffers) (user-error "No buffers given"))
   (tr--register-tour
-   (list :name name
-         :stops (mapcar (lambda (spec)
-                          (list :label (tr--buffer-label spec)
-                                :form (list 'tr-visit-buffer
-                                            (list 'quote spec))))
-                        buffers))))
+   (append (list :name name)
+           (and tr-buffer-tour-menus (list :menu t))
+           (list :stops (mapcar (lambda (spec)
+                                  (list :label (tr--buffer-label spec)
+                                        :form (list 'tr-visit-buffer
+                                                    (list 'quote spec))))
+                                buffers)))))
 
 (defconst tr-example-ovals
   (concat "      .----------.\n"
