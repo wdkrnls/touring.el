@@ -150,12 +150,16 @@ file may be read in order to show its contents."
 (defun tr-end-tour ()
   "End the current tour and return to where it began."
   (interactive)
-  (when tr--origin
-    (switch-to-buffer (car tr--origin))
-    (goto-char (cadr tr--origin)))
-  (setq tr--stack nil
-        tr--current-tour nil
-        tr--origin nil))
+  (let ((origin tr--origin))
+    (cond
+     ((null origin) nil)
+     ((buffer-live-p (car origin))
+      (switch-to-buffer (car origin))
+      (goto-char (cadr origin)))
+     (t (message "Origin buffer is gone; staying put")))
+    (setq tr--stack nil
+          tr--current-tour nil
+          tr--origin nil)))
 
 (defun tr--descend (name &optional index)
   "Push a frame for tour NAME at INDEX (default 0).  Runs nothing."
@@ -243,10 +247,13 @@ Does nothing when the run entered no sub-tour."
             (setq more (> (length tr--stack) frames))))))))
 
 (defun tr-next-stop ()
-  "Move to the next stop, leaving a finished sub-tour for its parent's next."
+  "Move to the next stop, announcing the end of the tour when there is none."
   (interactive)
   (unless tr--stack (user-error "No tour in progress"))
-  (tr--run-at (1+ (cdr (car tr--stack)))))
+  (let ((name (caar (last tr--stack))))
+    (tr--run-at (1+ (cdr (car tr--stack))))
+    (unless tr--stack
+      (message "Tour %s finished" name))))
 
 (defun tr-prev-stop ()
   "Move to the previous stop, walking backwards through the whole tree.
@@ -286,42 +293,44 @@ its deepest last stop rather than its first."
 
 (defun tr--preview-window-get ()
   "Return the window to preview in, borrowing one if need be.
-Prefer the live window used last; else reuse the sole ordinary window; else
-use an ordinary window other than the selected one."
+Never returns the selected window, since `set-window-buffer' on it would
+change `current-buffer' under the caller.  Outside the minibuffer the sole
+ordinary window *is* selected, so this returns nil there and the caller
+shows no preview; inside the minibuffer the selected window is the
+minibuffer's, so the ordinary window is borrowed as intended."
   (or (and tr--preview-window (window-live-p tr--preview-window)
            tr--preview-window)
       (setq tr--preview-window
-            (let ((wins (tr--preview-windows)))
-              (cond ((null wins) (selected-window))
-                    ((null (cdr wins)) (car wins))
-                    (t (or (car (delq (selected-window) wins)) (car wins))))))))
+            (car (delq (selected-window) (tr--preview-windows))))))
 
 (defun tr--preview-show (target)
   "Display TARGET, a (BUFFER . POSITION) cons or a string, reusing a window.
-Never selects a window, so it is safe to call from the minibuffer."
+Does nothing when no window may be borrowed.  Never selects a window, so it
+is safe to call from the minibuffer."
   (when target
-    (let* ((win (tr--preview-window-get))
-           (string-target (not (consp target)))
-           (buf (if string-target
-                    (get-buffer-create " *tr-preview*")
-                  (car target))))
-      (when (buffer-live-p buf)
-        (when string-target
-          (with-current-buffer buf
-            (unless (derived-mode-p 'special-mode) (special-mode))
-            (let ((inhibit-read-only t))
-              (erase-buffer)
-              (insert target))))
-        (unless (eq (window-buffer win) buf)
-          (unless (assq win tr--preview-restore)
-            (push (cons win (window-buffer win)) tr--preview-restore))
-          (set-window-buffer win buf))
-        (set-window-point
-         win
-         (min (if string-target
-                  (with-current-buffer buf (point-min))
-                (cdr target))
-              (with-current-buffer buf (point-max))))))))
+    (let ((win (tr--preview-window-get)))
+      (when win
+        (let* ((string-target (not (consp target)))
+               (buf (if string-target
+                        (get-buffer-create " *tr-preview*")
+                      (car target))))
+          (when (buffer-live-p buf)
+            (when string-target
+              (with-current-buffer buf
+                (unless (derived-mode-p 'special-mode) (special-mode))
+                (let ((inhibit-read-only t))
+                  (erase-buffer)
+                  (insert target))))
+            (unless (eq (window-buffer win) buf)
+              (unless (assq win tr--preview-restore)
+                (push (cons win (window-buffer win)) tr--preview-restore))
+              (set-window-buffer win buf))
+            (set-window-point
+             win
+             (min (if string-target
+                      (with-current-buffer buf (point-min))
+                    (cdr target))
+                  (with-current-buffer buf (point-max))))))))))
 
 (defun tr--preview-teardown ()
   "Put borrowed windows back the way they were."
@@ -545,8 +554,9 @@ stop label.  Each element of PATH is a sub-tour name, or a (NAME . INDEX)
 cons giving a 0-based index.  Returns the index the outermost frame is on."
   (let ((name (if (stringp tour) tour (plist-get tour :name))))
     (unless (tr--stops name) (user-error "No such tour: %s" name))
-    (setq tr--origin (list (current-buffer) (point))
-          tr--stack (list (cons name (tr--start-index name start)))
+    (unless tr--origin                 ; only the outermost start records one
+      (setq tr--origin (list (current-buffer) (point))))
+    (setq tr--stack (list (cons name (tr--start-index name start)))
           tr--current-tour name)
     (dolist (step path)
       (push (cons (if (consp step) (car step) step)
