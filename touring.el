@@ -412,7 +412,7 @@ Never signals, so `post-command-hook' cannot drop it."
 (defcustom tr-pick-stop-show-end t
   "When nil, `tr-pick-stop' hides its \".. (end tour)\" entry.
 Only the outermost entry is affected; the \".. (up to PARENT)\" entry of a
-sub-tour is always shown.  End such a tour with `tr-end-tour' instead."
+sub-tour is always shown.  A tour's own `:end' key overrides this."
   :type 'boolean)
 
 (defun tr-pick-stop ()
@@ -433,7 +433,7 @@ already at the outermost level.  The candidate under point is previewed."
                             (push (cons (plist-get s :label)
                                         (list 'stop s (setq i (1+ i))))
                                   out))))
-                 (table (if (or (cdr tr--stack) tr-pick-stop-show-end)
+                 (table (if (or (cdr tr--stack) (tr--show-end-p name))
                             (cons (cons (if (cdr tr--stack)
                                             (format ".. (up to %s)" (caadr tr--stack))
                                           ".. (end tour)")
@@ -608,6 +608,16 @@ cons giving a 0-based index.  Returns the index the outermost frame is on."
       (tr--run-current-stop))
     (and tr--stack (cdr (car tr--stack)))))
 
+(defun tr-discontinue-tour ()
+  "Forget the current tour without moving point.
+Unlike `tr-end-tour', the origin is discarded rather than jumped to."
+  (interactive)
+  (setq tr--stack nil
+        tr--current-tour nil
+        tr--origin nil)
+  (when (called-interactively-p 'interactive)
+    (message "Tour discontinued")))
+
 (defun tr-take-tour (&optional tour start)
   "Choose a tour from the menu and start it, optionally at START.
 START comes from the prefix argument as a 1-based stop number."
@@ -647,6 +657,16 @@ silently store `ignore' rather than `(ignore)' as the action."
                     `(list 'quote ,(cadr pair))
                   `(quote ,(cadr pair)))))
 
+(defun tr--keyword-code (rest)
+  "Return list-building code for the keyword pairs in REST, except :name."
+  (let (out)
+    (while rest
+      (unless (eq (car rest) :name)
+        (push (car rest) out)
+        (push (cadr rest) out))
+      (setq rest (cddr rest)))
+    (nreverse out)))
+
 (defmacro tr-plan-tour (&rest args)
   "Register a tour built from alternating label forms and action forms.
 Keywords at the end:
@@ -663,7 +683,7 @@ now and stored as data.  Returns the tour plist."
          (hash (substring (secure-hash 'sha1 (prin1-to-string stops)) 0 8)))
     `(tr--register-tour
       (list :name (or ,(plist-get rest :name) ,hash)
-            :on-error ,(plist-get rest :on-error)
+            ,@(tr--keyword-code rest)
             :stops (list ,@(mapcar #'tr--stop-form stops))))))
 
 (defmacro tr-stop (label form &rest kw)
@@ -829,6 +849,22 @@ With no INDEX the stop goes at the end."
     tr--tours))
 
 ;;;; Buffer tours
+
+;;;###autoload
+(defun tr-switch-tour (name)
+  "Replace any tour in progress with tour NAME and open its stop menu.
+The frame does not move: the replaced tour's origin is discarded, and ending
+NAME returns to wherever you stood when you invoked this.
+
+The stop menu always appears, whatever `tr-begin-in-menu',
+`tr-buffer-tour-menus' or the tour's own `:menu' key say.  That, plus the
+in-place replacement, is what makes this usable as a persistent switcher for
+tours whose stops are buffers -- no trip through `tr-take-tour', and no
+prefix argument to suppress the menu."
+  (interactive (list (tr--read-tour-name "Switch to: ")))
+  (tr-discontinue-tour)
+  (let ((tr-begin-in-menu t))
+    (tr-begin-tour name)))
 
 (defun tr--buffer-label (spec)
   "Return a stop label for the buffer SPEC."
@@ -998,7 +1034,22 @@ SPEC is a buffer, a buffer name, a file name, or (BUFFER-OR-FILE . POSITION)."
             (and tr--edit-done tr--edit-result)))
       (when (buffer-live-p buf) (kill-buffer buf)))))
 
-(defun tr-buffer-tour (name buffers)
+(defcustom tr-buffer-tour-hide-end t
+  "When non-nil, `tr-buffer-tour' tours hide the \".. (end tour)\" entry.
+End such a tour with `tr-end-tour' instead, which is also what `beframed'
+users expect: the menu is for moving, not for terminating."
+  :type 'boolean)
+
+(defun tr--show-end-p (name)
+  "Non-nil if the stop menu for the tour NAME should offer \".. (end tour)\".
+A tour's `:end' key wins, including an explicit nil; otherwise
+`tr-pick-stop-show-end'."
+  (let ((tour (gethash name tr--tours)))
+    (if (plist-member tour :end)
+        (plist-get tour :end)
+      tr-pick-stop-show-end)))
+
+(defun tr-create-buffer-tour (name buffers)
   "Register a buffer tour called NAME that visits BUFFERS in order.
 BUFFERS is a list of buffer objects, buffer names, file names, or
 \(BUFFER-OR-FILE . POSITION) conses.
@@ -1014,6 +1065,7 @@ and \\`C-c C-c' accepts."
   (tr--register-tour
    (append (list :name name)
            (and tr-buffer-tour-menus (list :menu t))
+           (and tr-buffer-tour-hide-end (list :end nil))
            (list :stops (mapcar (lambda (spec)
                                   (list :label (tr--buffer-label spec)
                                         :form (list 'tr-visit-buffer

@@ -643,7 +643,7 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
 
 (ert-deftest tr-buffer-tour-builds-visit-stops ()
   (tr-test-with-tours
-    (tr-buffer-tour "Files" '("/tmp/a.el" ("/tmp/b.el" . 42)))
+    (tr-create-buffer-tour "Files" '("/tmp/a.el" ("/tmp/b.el" . 42)))
     (let ((stops (tr--stops "Files")))
       (should (equal (mapcar (lambda (s) (plist-get s :label)) stops)
                      '("a.el" "b.el @42")))
@@ -657,7 +657,7 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
     (let ((buf (get-buffer-create " *tr-test-tour-buf*")))
       (unwind-protect
           (progn
-            (tr-buffer-tour "Live" (list buf))
+            (tr-create-buffer-tour "Live" (list buf))
             (should (equal (plist-get (car (tr--stops "Live")) :label)
                            " *tr-test-tour-buf*"))
             (should (equal (plist-get (car (tr--stops "Live")) :form)
@@ -973,11 +973,145 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
 (ert-deftest tr-buffer-tour-marks-its-tours-for-a-menu ()
   (tr-test-with-tours
     (let ((tr-buffer-tour-menus t))
-      (tr-buffer-tour "Files" '("/tmp/a.el"))
+      (tr-create-buffer-tour "Files" '("/tmp/a.el"))
       (should (plist-get (gethash "Files" tr--tours) :menu)))
     (let ((tr-buffer-tour-menus nil))
-      (tr-buffer-tour "Files" '("/tmp/a.el"))
+      (tr-create-buffer-tour "Files" '("/tmp/a.el"))
       (should-not (plist-member (gethash "Files" tr--tours) :menu)))))
+
+(ert-deftest tr-pick-stop-hides-end-for-a-tour-that-asks ()
+  (tr-test-with-tours
+    (tr--register-tour
+     (list :name "Q" :end nil
+           :stops (list (list :label "q0"
+                              :form '(setq tr-test-log (cons 'q0 tr-test-log))))))
+    (tr-begin-tour "Q" "q0")
+    (let (seen)
+      (tr-test-with-stub completing-read
+          (lambda (_prompt collection &rest _)
+            (setq seen (all-completions "" collection))
+            "q0")
+        (tr-pick-stop))
+      (should-not (member ".. (end tour)" seen)))))
+
+;;;; Nested tours that hide the end entry
+
+(ert-deftest tr-pick-stop-keeps-up-entry-for-nested-tours-that-hide-end ()
+  (tr-test-with-tours
+    (tr-plan-tour "i0" (ignore) :end nil :name "Inner")
+    (tr-plan-tour "take-inner" (ignore) :end nil :name "Outer")
+    (tr-nest-tour "Outer" "Inner" 0)
+    (tr-begin-tour "Outer")
+    (should (equal (mapcar #'car tr--stack) '("Inner" "Outer")))
+    (let (seen)
+      (tr-test-with-stub completing-read
+          (lambda (_prompt collection &rest _)
+            (setq seen (all-completions "" collection))
+            "i0")
+        (tr-pick-stop))
+      (should (member ".. (up to Outer)" seen)))))
+
+(ert-deftest tr-pick-stop-show-end-still-wins-without-an-override ()
+  (tr-test-with-tours
+    (let ((tr-pick-stop-show-end nil))
+      (tr-plan-tour "only" (ignore) :name "T")
+      (tr-begin-tour "T")
+      (let (seen)
+        (tr-test-with-stub completing-read
+            (lambda (_prompt collection &rest _)
+              (setq seen (all-completions "" collection))
+              "only")
+          (tr-pick-stop))
+        (should-not (member ".. (end tour)" seen))))))
+
+(ert-deftest tr-buffer-tour-hides-the-end-entry ()
+  (tr-test-with-tours
+    (let ((tr-buffer-tour-hide-end t))
+      (tr-create-buffer-tour "Files" '("/tmp/a.el"))
+      (should (plist-member (gethash "Files" tr--tours) :end))
+      (should-not (plist-get (gethash "Files" tr--tours) :end)))))
+
+(ert-deftest tr-buffer-tour-hide-end-can-be-turned-off ()
+  (tr-test-with-tours
+    (let ((tr-buffer-tour-hide-end nil))
+      (tr-create-buffer-tour "Files" '("/tmp/a.el"))
+      (should-not (plist-member (gethash "Files" tr--tours) :end)))))
+
+(ert-deftest tr-buffer-tour-menu-has-no-end-entry ()
+  (tr-test-with-tours
+    (let ((tr-buffer-tour-menus t)
+          (tr-buffer-tour-hide-end t))
+      (tr-create-buffer-tour "Files" '("/tmp/a.el" "/tmp/b.el"))
+      (let (seen)
+        (tr-test-with-stub completing-read
+            (lambda (_prompt collection &rest _)
+              (setq seen (all-completions "" collection))
+              "a.el")
+          (tr-begin-tour "Files"))
+        (should-not (member ".. (end tour)" seen))
+        (should (member "a.el" seen))))))
+
+(ert-deftest tr-keyword-code-forwards-all-but-name ()
+  (should (equal (tr--keyword-code '(:name "T" :end nil :menu t))
+                 '(:end nil :menu t)))
+  (should (equal (tr--keyword-code '(:on-error skip)) '(:on-error skip)))
+  (should (null (tr--keyword-code nil)))
+  (should (equal (tr--keyword-code '(:end)) '(:end nil))))
+
+; dangling keyword
+
+(ert-deftest tr-plan-tour-forwards-extra-keywords ()
+  (tr-test-with-tours
+    (let ((tour (tr-plan-tour "x" (ignore) :end nil :menu t :name "K")))
+      (should (plist-member tour :end))
+      (should-not (plist-get tour :end))
+      (should (eq (plist-get tour :menu) t))
+      (should (equal (plist-get tour :name) "K")))))
+
+(ert-deftest tr-plan-tour-forwards-unknown-keywords ()
+  "A key the package does not know about is still stored, for forward compat."
+  (tr-test-with-tours
+    (let ((tour (tr-plan-tour "x" (ignore) :future-knob "v" :name "F")))
+      (should (equal (plist-get tour :future-knob) "v")))))
+
+(ert-deftest tr-plan-tour-default-name-survives-extra-keywords ()
+  (tr-test-with-tours
+    (let ((tour (tr-plan-tour "x" (ignore) :end nil)))
+      (should (stringp (plist-get tour :name))))))
+
+(ert-deftest tr-nest-tour-preserves-the-childs-end-setting ()
+  "The nested plist is data, so `:end nil' must survive being copied in."
+  (tr-test-with-tours
+    (tr-plan-tour "i0" (ignore) :end nil :name "Inner")
+    (tr-plan-tour "take-inner" (ignore) :name "Outer")
+    (tr-nest-tour "Outer" "Inner")
+    (let ((form (plist-get (nth 1 (tr--stops "Outer")) :form)))
+      (should (plist-member (cadr form) :end))
+      (should-not (plist-get (cadr form) :end)))))
+
+;;;; Descending into a name that was never registered
+
+(ert-deftest tr-descend-signals-for-an-unregistered-tour ()
+  "Pins today's contract: a stop may only return a *registered* tour."
+  (tr-test-with-tours
+    (should-error (tr--descend "Inner") :type 'user-error)))
+
+(ert-deftest tr-switch-tour-replaces-in-place-and-re-anchors-the-origin ()
+  (tr-test-with-tours
+    (tr-plan-tour "a0" (ignore) :name "A")
+    (tr-plan-tour "b0" (ignore) "b1" (ignore) :name "B")
+    (tr-begin-tour "A")
+    (let ((here (current-buffer))
+          (anchor (point)))
+      (goto-char (point-max))           ; move after the first tour started
+      (tr-test-with-stub completing-read
+          (lambda (&rest _) "b1")
+        (tr-switch-tour "B"))
+      (should (equal (mapcar #'car tr--stack) '("B")))
+      (should (eq (car tr--origin) here))
+      (should (= (cadr tr--origin) (point-max)))   ; not the original anchor
+      (tr-end-tour)
+      (should (= (point) (point-max))))))
 
 (provide 'touring-tests)
 ;;; touring-tests.el ends here
