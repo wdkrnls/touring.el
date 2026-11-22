@@ -409,6 +409,12 @@ Never signals, so `post-command-hook' cannot drop it."
 
 ;;;; Picking stops
 
+(defcustom tr-pick-stop-show-end t
+  "When nil, `tr-pick-stop' hides its \".. (end tour)\" entry.
+Only the outermost entry is affected; the \".. (up to PARENT)\" entry of a
+sub-tour is always shown.  End such a tour with `tr-end-tour' instead."
+  :type 'boolean)
+
 (defun tr-pick-stop ()
   "Pick a stop of the current tour and run it.
 The \"..\" entry moves to the parent tour's menu, or ends the tour when
@@ -427,12 +433,13 @@ already at the outermost level.  The candidate under point is previewed."
                             (push (cons (plist-get s :label)
                                         (list 'stop s (setq i (1+ i))))
                                   out))))
-                 (table (cons (cons (if (cdr tr--stack)
-                                        (format ".. (up to %s)"
-                                                (caadr tr--stack))
-                                      ".. (end tour)")
-                                    '(up))
-                              cells))
+                 (table (if (or (cdr tr--stack) tr-pick-stop-show-end)
+                            (cons (cons (if (cdr tr--stack)
+                                            (format ".. (up to %s)" (caadr tr--stack))
+                                          ".. (end tour)")
+                                        '(up))
+                                  cells)
+                          cells))
                  (annot (lambda (cand)
                           (let ((c (cdr (assoc cand table))))
                             (pcase c
