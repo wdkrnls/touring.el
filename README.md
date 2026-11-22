@@ -1,6 +1,6 @@
 # touring.el
 
-A facility for touring around Emacs buffers: the user defines an ordered list of actions, then walks through them forwards and backwards, or jumps around with a completing-read menu. Tours are nestable within tours. So, you can take tours inside of tours inside of tours.
+A facility for touring around Emacs: the user defines an ordered list of actions, then walks through them forwards and backwards, or jumps around with a completing-read menu. Tours are nestable within tours. So, you can take tours inside of tours inside of tours.
 
 ## What a tour is
 
@@ -35,11 +35,11 @@ Define a tour like so:
   :name "Example Tour")
 ```
 
-M-x tr-take-tour      ; pick it from the menu and start
-M-x tr-next-stop      ; walk forward
-M-x tr-prev-stop      ; walk back (re-runs the stop's body)
-M-x tr-pick-stop      ; choose any stop by name
-M-x tr-end-tour       ; return to where you started
+* `M-x tr-take-tour`    ; pick it from the menu and start
+* `M-x tr-next-stop`    ; walk forward
+* `M-x tr-prev-stop`    ; walk back (re-runs the stop's body)
+* `M-x tr-pick-stop`    ; choose any stop by name
+* `M-x tr-end-tour`     ; return to where you started
 
 `tr-end-tour` always returns to the buffer and point where the *outermost*
 tour started; nested starts never overwrite that origin.
@@ -58,20 +58,24 @@ for `:name` and for label strings. Action forms are quoted, not evaluated.
 A bare nested `tr-plan-tour` action is planned *eagerly* and stored as data:
 
 ```elisp
-(let ((owl "Draw an Owl"))
-  (tr-plan-tour
-    "Open foo.el" (find-file "foo.el")
-    "Conduct a sub-tour"
-    (tr-plan-tour
-      "Ovals" (insert "First draw some ovals. ")
-      "Rest"  (insert "Then draw the rest of the owl!")
-      :name owl)
-    :name "Example Tour"))
+(tr-plan-tour
+  "Draw some ovals"
+  (progn
+    (switch-to-buffer (get-buffer-create "*Draw an Owl*"))
+    (erase-buffer)
+    (insert "Draw some ovals:\n\n")
+    (insert tr-example-ovals "\n")
+    (insert tr-example-ovals))
+  "Draw the rest of the owl"
+  (progn
+    (switch-to-buffer (get-buffer-create "*Draw an Owl*"))
+    (erase-buffer)
+    (insert "Draw the rest of the owl:\n\n")
+    (insert tr-example-owl))
+  :name "Draw an Owl")
 ```
 
-The sub-tour registers immediately (so its `:name` must be resolvable at plan
-time) and the nesting stop is recognisable by `tr-raise-tour`, which inlines a
-sub-tour's stops wherever another tour nests it.
+A sub-tour registers immediately (so its `:name` must be resolvable at planning time) and the nesting stop is recognisable by `tr-raise-tour`, which inlines a sub-tour's stops wherever another tour nests it. Note that the code is quoted but not run, so there needs to be a little bit of duplication to capture buffer objects unless you make a defvar, i.e., for the `"*Draw an Owl*"` string.
 
 ## Navigation is linear
 
@@ -179,7 +183,5 @@ emacs -Q --batch -L . -l touring-tests.el -f ert-run-tests-batch-and-exit
 
 ## Status
 
-Buffer tours and demo tours are implemented. Follow-tour integration — where
-another package generates stops programmatically and starts the tour — is the
-next piece; stops are just forms, so a generator only has to produce a tour
-plist.
+The basics are implemented. The package was written in order to implement some planned functionality in [concept.el](https://github.com/wdkrnls/concept.el). Some further iterations to ensure that functionality is achievable might be needed.
+
