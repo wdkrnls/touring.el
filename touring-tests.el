@@ -830,5 +830,84 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
     (should (<= (length long) 48))
     (should (string-suffix-p "..." long))))
 
+(defvar tr-test-messages nil
+  "Messages captured by `tr-test-capture-messages'.")
+
+(defmacro tr-test-capture-messages (&rest body)
+  "Return the messages BODY emits, as a list of strings."
+  (declare (indent 0))
+  `(let ((tr-test-messages nil))
+     (tr-test-with-stub message
+         (lambda (fmt &rest args)
+           (push (apply #'format-message fmt args) tr-test-messages))
+       ,@body)
+     (nreverse tr-test-messages)))
+
+(defun tr-test-messages-mentioning (needle messages)
+  "Return the elements of MESSAGES that contain NEEDLE."
+  (let (out)
+    (dolist (m messages (nreverse out))
+      (when (string-match-p needle m) (push m out)))))
+
+;;;; Announcing the end of a tour
+
+(ert-deftest tr-next-stop-announces-the-end-at-the-outermost-level ()
+  (tr-test-with-tours
+    (tr-plan-tour "only" (ignore) :name "Solo")
+    (tr-begin-tour "Solo")
+    (let ((messages (tr-test-capture-messages (tr-next-stop))))
+      (should (equal messages '("Tour Solo finished")))
+      (should (null tr--stack))
+      (should (null tr--current-tour)))))
+
+(ert-deftest tr-next-stop-names-the-outermost-tour-from-a-subtour ()
+  "Overshooting the end from inside B must announce A, not B."
+  (tr-test-with-tours
+    (tr-test-build-nested)
+    (tr-begin-tour "A" 2)               ; spawning stop, entering B at b0
+    (tr-next-stop)                      ; b1
+    (tr-next-stop)                      ; resumes A at a2
+    (should (equal (mapcar #'car tr--stack) '("A")))
+    (let ((messages (tr-test-capture-messages (tr-next-stop))))
+      (should (equal messages '("Tour A finished")))
+      (should (null tr--stack)))))
+
+(ert-deftest tr-next-stop-is-silent-when-a-subtour-completes ()
+  "Running off the end of B resumes A; that is not the end of a tour."
+  (tr-test-with-tours
+    (tr-test-build-nested)
+    (tr-begin-tour "A" 2)               ; entering B at b0
+    (let ((messages (tr-test-capture-messages (tr-next-stop))))
+      (should (null messages))
+      (should (equal (mapcar #'car tr--stack) '("B" "A")))
+      (should (= 1 (cdr (car tr--stack)))))))
+
+(ert-deftest tr-next-stop-signals-when-no-tour-is-in-progress ()
+  (tr-test-with-tours
+    (should-error (tr-next-stop) :type 'user-error)))
+
+(ert-deftest tr-end-tour-does-not-announce ()
+  "Ending by command is deliberate; only pressing forward announces."
+  (tr-test-with-tours
+    (tr-plan-tour "only" (ignore) :name "T")
+    (tr-begin-tour "T")
+    (let ((messages (tr-test-capture-messages (tr-end-tour))))
+      (should (null (tr-test-messages-mentioning "finished" messages)))
+      (should (null tr--stack)))))
+
+(ert-deftest tr-end-tour-survives-a-killed-origin ()
+  "A dead origin must not leave the tour un-endable."
+  (tr-test-with-tours
+    (let ((dead (generate-new-buffer " *tr-dead*")))
+      (kill-buffer dead)
+      (tr-plan-tour "only" (ignore) :name "T")
+      (tr-begin-tour "T")
+      (setq tr--origin (list dead 1))   ; pretend it died mid-tour
+      (let ((messages (tr-test-capture-messages (tr-end-tour))))
+        (should (tr-test-messages-mentioning "gone" messages))
+        (should (null tr--stack))
+        (should (null tr--current-tour))
+        (should (null tr--origin))))))
+
 (provide 'touring-tests)
 ;;; touring-tests.el ends here
