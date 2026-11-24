@@ -374,29 +374,44 @@ is safe to call from the minibuffer."
         (cons buf (or pos 1))
       (format "%s -- not visited yet" what))))
 
+(defun tr--preview-eval (stop)
+  "Run STOP's body quietly and return a preview of where it landed, or nil.
+Errors are swallowed: a preview must never prompt, signal, or leave the
+minibuffer, so this bypasses `tr--run-stop' and its `:on-error' policy.
+Only stops whose author declared them safe (`:preview' of t) reach here."
+  (condition-case nil
+      (let ((value (eval (plist-get stop :form) t)))
+        (cond ((buffer-live-p value) (cons value 1))
+              ((and (markerp value) (marker-buffer value))
+               (cons (marker-buffer value) (marker-position value)))
+              (t (let ((win (minibuffer-selected-window)))
+                   (and win (cons (window-buffer win) (window-point win)))))))
+    (error nil)))
+
+(defvar tr--preview-last nil
+  "Candidate whose preview is currently shown, so it is not re-evaluated.")
+
 (defun tr--preview-target (stop)
   "Return a preview for STOP: a (BUFFER . POSITION) cons or a string.
-Calls the stop's `:preview' function if present, else recognises
-visit-shaped forms.  Never evaluates the stop's body."
+A `:preview' of t means the stop is safe to run, so the body is evaluated
+and its landing place is previewed; a `:preview' function is called with
+STOP; otherwise visit-shaped forms are recognised, and anything else shows
+the form itself.  The body is evaluated only when the stop says it is safe."
   (let* ((custom (plist-get stop :preview))
          (form (plist-get stop :form))
-         (hit (pcase form
-                (`(tr-visit-buffer (quote ,spec))
-                 (tr--preview-spec-target spec))
-                (`(find-file ,(and (pred stringp) file))
-                 (tr--preview-spec-target file))
-                (`(switch-to-buffer ,(and (pred stringp) name))
-                 (tr--preview-spec-target name))
-                (_ nil))))
-    (cond
-     ((functionp custom) (funcall custom stop))
-     (hit hit)
-     (t (concat "Will run:\n\n" (pp-to-string form))))))
-
-(defun tr--preview-candidate ()
-  "Return the candidate vertico highlights, else the minibuffer text."
-  (cond ((fboundp 'vertico--candidate) (vertico--candidate))
-        (t (minibuffer-contents-no-properties))))
+         (hit (cond
+               ((eq custom t) (tr--preview-eval stop))
+               ((functionp custom) (funcall custom stop))
+               ((pcase form
+                  (`(tr-visit-buffer (quote ,spec)) (tr--preview-spec-target spec))
+                  (`(find-file ,(and (pred stringp) file))
+                   (tr--preview-spec-target file))
+                  (`(switch-to-buffer ,(and (pred stringp) name))
+                   (tr--preview-spec-target name))
+                  (_ nil)))
+               (t nil))))
+    (cond (hit hit)
+          (t (concat "Will run:\n\n" (pp-to-string form))))))
 
 (defun tr--preview-update ()
   "Preview the stop belonging to the current completion candidate.
@@ -404,13 +419,21 @@ Never signals, so `post-command-hook' cannot drop it."
   (ignore-errors
     (let* ((cand (tr--preview-candidate))
            (cell (and cand (cdr (assoc cand tr--preview-table)))))
-      (when (eq (car-safe cell) 'stop)
-        (tr--preview-show (tr--preview-target (cadr cell)))))))
+      (unless (equal cand tr--preview-last)
+        (setq tr--preview-last cand)
+        (when (eq (car-safe cell) 'stop)
+          (tr--preview-show (tr--preview-target (cadr cell))))))))
 
 (defun tr--preview-setup ()
   "Arrange for live previews inside the minibuffer."
+  (setq tr--preview-last nil)
   (add-hook 'post-command-hook #'tr--preview-update 90 t)
   (tr--preview-update))
+
+(defun tr--preview-candidate ()
+  "Return the candidate vertico highlights, else the minibuffer text."
+  (cond ((fboundp 'vertico--candidate) (vertico--candidate))
+        (t (minibuffer-contents-no-properties))))
 
 ;;;; Picking stops
 
