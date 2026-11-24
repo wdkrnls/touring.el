@@ -1,5 +1,10 @@
 ;;; touring.el --- Tour buffers, follows and demos  -*- lexical-binding: t; -*-
 
+;; Copyright (C) 2026 Kyle Andrews
+
+;; Author: Kyle Andrews <kyle.c.andrews@gmail.com>
+;; Maintainer: Kyle Andrews <kyle.c.andrews@gmail.com>
+;; Version: 0.1.0
 ;; Keywords: convenience
 ;; Package-Requires: ((emacs "27.1"))
 
