@@ -1,6 +1,6 @@
 # touring.el
 
-A facility for touring around Emacs: the user defines an ordered list of actions, then walks through them forwards and backwards, or jumps around with a completing-read menu. Tours are nestable within tours. So, you can take tours inside of tours inside of tours.
+This package provides a facility for interactively touring around Emacs: the user defines an ordered list of actions generating "stops", then switches between "stops" either forwards, backwards, or by jumping between arbitrary stops via a `completing-read` menu. Tours are nestable within tours. So, you can take tours inside of tours inside of tours.
 
 ## What a tour is
 
@@ -36,6 +36,7 @@ Define a tour like so:
 ```
 
 * `M-x tr-take-tour`    ; pick it from the menu and start
+* `M-x tr-switch-tour   ; pick a new tour and start from it's menu
 * `M-x tr-next-stop`    ; walk forward
 * `M-x tr-prev-stop`    ; walk back (re-runs the stop's body)
 * `M-x tr-pick-stop`    ; choose any stop by name
