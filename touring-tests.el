@@ -22,6 +22,8 @@
          (tr--preview-table nil)
          (tr--preview-window nil)
          (tr--preview-restore nil)
+         (tr--preview-last nil)
+         (tr--preview-created nil)
          (tr-error-policy 'abort)
          (tr-test-log nil))
      ,@body))
@@ -1112,6 +1114,291 @@ A is \"a0\", the sub-tour, \"a2\"; B is \"b0\", \"b1\"."
       (should (= (cadr tr--origin) (point-max)))   ; not the original anchor
       (tr-end-tour)
       (should (= (point) (point-max))))))
+
+;;;; Switching tours DWIM
+
+(ert-deftest tr-switch-tour-dwim-shows-the-menu-without-picking ()
+  (tr-test-with-tours
+    (tr-plan-tour "first" (ignore) "second" (ignore) :name "T")
+    (tr-begin-tour "T")
+    (let ((picked nil) (shown nil))
+      (tr-test-with-stub tr-pick-tour
+          (lambda () (setq picked t) "T")
+        (tr-test-with-stub tr-pick-stop
+            (lambda () (setq shown t))
+          (tr-switch-tour-dwim)))
+      (should-not picked)
+      (should shown)
+      (should (equal (mapcar #'car tr--stack) '("T"))))))
+
+(ert-deftest tr-switch-tour-dwim-leaves-a-subtour-current ()
+  "Nested in B under A, the menu shown is B's and nothing is popped."
+  (tr-test-with-tours
+    (tr-test-build-nested)
+    (tr-begin-tour "A" 2)               ; descends into B at b0
+    (let ((origin tr--origin) (shown nil))
+      (tr-test-with-stub tr-pick-stop (lambda () (setq shown t))
+        (tr-switch-tour-dwim))
+      (should shown)
+      (should (equal (mapcar #'car tr--stack) '("B" "A")))
+      (should (eq tr--origin origin)))))
+
+(ert-deftest tr-switch-tour-dwim-does-not-restart-a-running-tour ()
+  "A second press must not re-anchor the origin or reset the index."
+  (tr-test-with-tours
+    (tr-plan-tour "first" (ignore) "second" (ignore) :name "T")
+    (tr-begin-tour "T")
+    (let ((origin tr--origin))
+      (tr-test-with-stub tr-pick-stop (lambda () nil)
+        (tr-test-with-stub tr-pick-tour
+            (lambda () (user-error "the picker should not have run"))
+          (tr-switch-tour-dwim)))
+      (should (eq tr--origin origin))
+      (should (= 0 (cdr (car tr--stack)))))))
+
+(ert-deftest tr-switch-tour-dwim-picks-and-starts-fresh-with-a-prefix ()
+  (tr-test-with-tours
+    (tr-plan-tour "first" (ignore) "second" (ignore) :name "T")
+    (tr-begin-tour "T")
+    (let ((origin tr--origin))
+      (tr-test-with-stub tr-pick-tour (lambda () "T")
+        (tr-test-with-stub completing-read (lambda (&rest _) "second")
+          (tr-switch-tour-dwim '(4))))
+      (should-not (eq tr--origin origin))     ; fresh start re-anchored it
+      (should (= 1 (cdr (car tr--stack)))))))
+
+(ert-deftest tr-switch-tour-dwim-picks-when-no-tour-is-running ()
+  (tr-test-with-tours
+    (tr-plan-tour "only" (ignore) :name "T")
+    (let ((picked nil))
+      (tr-test-with-stub tr-pick-tour
+          (lambda () (setq picked t) "T")
+        (tr-test-with-stub completing-read (lambda (&rest _) "only")
+          (tr-switch-tour-dwim)))
+      (should picked)
+      (should (equal (mapcar #'car tr--stack) '("T"))))))
+
+(ert-deftest tr-switch-tour-dwim-leaves-a-running-tour-alone-on-cancel ()
+  (tr-test-with-tours
+    (tr-plan-tour "first" (ignore) "second" (ignore) :name "T")
+    (tr-begin-tour "T")
+    (let ((origin tr--origin))
+      (tr-test-with-stub tr-pick-tour (lambda () nil)
+        (tr-switch-tour-dwim '(4)))
+      (should (equal (mapcar #'car tr--stack) '("T")))
+      (should (eq tr--origin origin)))))
+
+;;;; Preview evaluation
+
+(ert-deftest tr-preview-eval-returns-a-buffer-cons ()
+  (tr-test-with-tours
+    (let ((buf (get-buffer-create " *tr-safe*")))
+      (unwind-protect
+          (let ((target (tr--preview-eval
+                         (list :label "x"
+                               :form (list 'get-buffer-create " *tr-safe*")))))
+            (should (consp target))
+            (should (eq (car target) buf))
+            (should (= 1 (cdr target))))
+        (kill-buffer buf)))))
+
+(ert-deftest tr-preview-eval-is-nil-when-nothing-happened ()
+  (tr-test-with-tours
+    (should (null (tr--preview-eval (list :label "x" :form '(ignore)))))))
+
+(ert-deftest tr-preview-eval-swallows-errors ()
+  (tr-test-with-tours
+    (should (null (tr--preview-eval (list :label "x" :form '(error "bang")))))))
+
+(ert-deftest tr-preview-eval-notices-a-buffer-switch ()
+  "A body that only navigates still has somewhere to preview."
+  (tr-test-with-tours
+    (let ((other (get-buffer-create " *tr-other*"))
+          (origin (current-buffer)))
+      (unwind-protect
+          (let ((target (tr--preview-eval
+                         (list :label "x"
+                               :form (list 'switch-to-buffer
+                                           (list 'get-buffer-create
+                                                 " *tr-other*"))))))
+            (should (consp target))
+            (should (eq (car target) other)))
+        (switch-to-buffer origin)
+        (kill-buffer other)))))
+
+(ert-deftest tr-preview-eval-records-a-new-buffer ()
+  (tr-test-with-tours
+    (unwind-protect
+        (progn
+          (tr--preview-eval
+           (list :label "x" :form (list 'get-buffer-create " *tr-new*")))
+          (should (memq (get-buffer " *tr-new*") tr--preview-created)))
+      (when (get-buffer " *tr-new*") (kill-buffer " *tr-new*")))))
+
+(ert-deftest tr-preview-eval-records-buffers-even-when-the-body-fails ()
+  (tr-test-with-tours
+    (unwind-protect
+        (progn
+          (tr--preview-eval
+           (list :label "x"
+                 :form '(progn (get-buffer-create " *tr-half*")
+                               (error "bang"))))
+          (should (memq (get-buffer " *tr-half*") tr--preview-created)))
+      (when (get-buffer " *tr-half*") (kill-buffer " *tr-half*")))))
+
+;;;; Preview cleanup
+
+(ert-deftest tr-preview-teardown-kills-created-buffers ()
+  (tr-test-with-tours
+    (let ((buf (get-buffer-create " *tr-created*")))
+      (setq tr--preview-created (list buf))
+      (tr--preview-teardown)
+      (should-not (buffer-live-p buf)))))
+
+(ert-deftest tr-preview-teardown-spares-modified-buffers ()
+  "Killing a modified buffer would prompt, and a preview must not prompt."
+  (tr-test-with-tours
+    (let ((buf (get-buffer-create " *tr-dirty*")))
+      (unwind-protect
+          (progn
+            (with-current-buffer buf (insert "work in progress"))
+            (setq tr--preview-created (list buf))
+            (tr--preview-teardown)
+            (should (buffer-live-p buf)))
+        (kill-buffer buf)))))
+
+(ert-deftest tr-preview-teardown-spares-buffers-that-already-existed ()
+  "Only buffers the preview itself created are ever candidates."
+  (tr-test-with-tours
+    (let ((buf (get-buffer-create " *tr-mine*")))
+      (unwind-protect
+          (progn
+            (tr--preview-teardown)
+            (should (buffer-live-p buf)))
+        (kill-buffer buf)))))
+
+(ert-deftest tr-preview-teardown-clears-its-record ()
+  (tr-test-with-tours
+    (setq tr--preview-created (list (get-buffer-create " *tr-x*")))
+    (tr--preview-teardown)
+    (should (null tr--preview-created))
+    (should (null tr--preview-restore))
+    (should (null tr--preview-window))))
+
+(ert-deftest tr-preview-setup-clears-a-stale-record ()
+  (tr-test-with-tours
+    (setq tr--preview-last "stale"
+          tr--preview-created (list (get-buffer-create " *tr-stale*")))
+    (unwind-protect
+        (tr-test-with-stub tr--preview-update (lambda () nil)
+          (tr--preview-setup))
+      (remove-hook 'post-command-hook #'tr--preview-update t)
+      (when (get-buffer " *tr-stale*") (kill-buffer " *tr-stale*")))
+    (should (null tr--preview-last))
+    (should (null tr--preview-created))))
+
+;;;; Preview targets
+
+(ert-deftest tr-preview-target-runs-a-stop-marked-safe ()
+  (tr-test-with-tours
+    (let ((buf (get-buffer-create " *tr-safe*")))
+      (unwind-protect
+          (let ((target (tr--preview-target
+                         (list :label "x" :preview t
+                               :form (list 'get-buffer-create " *tr-safe*")))))
+            (should (consp target))
+            (should (eq (car target) buf)))
+        (kill-buffer buf)))))
+
+(ert-deftest tr-preview-target-falls-back-when-a-safe-stop-does-nothing ()
+  (tr-test-with-tours
+    (let ((target (tr--preview-target
+                   (list :label "x" :preview t :form '(ignore)))))
+      (should (stringp target))
+      (should (string-match-p "Will run" target)))))
+
+(ert-deftest tr-preview-target-does-not-run-an-undeclared-stop ()
+  (tr-test-with-tours
+    (tr--preview-target (list :label "x"
+                              :form '(setq tr-test-log (cons 'ran tr-test-log))))
+    (should-not tr-test-log)))
+
+(ert-deftest tr-preview-target-does-not-run-when-a-function-previews ()
+  (tr-test-with-tours
+    (let ((target (tr--preview-target
+                   (list :label "x"
+                         :preview (lambda (_stop) "custom")
+                         :form '(setq tr-test-log (cons 'ran tr-test-log))))))
+      (should-not tr-test-log)
+      (should (equal target "custom")))))
+
+(ert-deftest tr-preview-target-ignores-a-preview-value-that-is-not-t ()
+  "`:preview' must be t or a function; anything else is inert."
+  (tr-test-with-tours
+    (let ((target (tr--preview-target
+                   (list :label "x" :preview 'yes
+                         :form '(setq tr-test-log (cons 'ran tr-test-log))))))
+      (should-not tr-test-log)
+      (should (stringp target)))))
+
+(defmacro tr-test-in-minibuffer (&rest body)
+  "Evaluate BODY with a minibuffer active, then leave it.
+BODY runs while the minibuffer window is selected, which is the context
+`post-command-hook' previews actually run in and the one ordinary buffer tests
+never reach.  `exit-minibuffer' in the setup hook ends the read immediately,
+so no input is required."
+  (declare (indent 0))
+  `(let (result)
+     (minibuffer-with-setup-hook
+         (lambda ()
+           (setq result (progn ,@body))
+           (exit-minibuffer))
+       (read-string "tr-test: "))
+     result))
+
+(ert-deftest tr-preview-show-keeps-the-minibuffer-selected ()
+  "Displaying a preview must not strand point in the preview buffer."
+  (let ((target (get-buffer-create " *tr-preview-target*"))
+        before
+        after)
+    (unwind-protect
+        (tr-test-in-minibuffer
+         (setq before (selected-window))
+         (tr--preview-show (cons target 1))
+         (setq after (selected-window)))
+      (kill-buffer target))
+    (should (window-minibuffer-p before))
+    (should (eq before after))))
+
+(ert-deftest tr-preview-show-does-not-move-the-minibuffer-point ()
+  "The prompt must stay usable: point in the minibuffer is untouched."
+  (let ((target (get-buffer-create " *tr-preview-target*"))
+        before
+        after)
+    (unwind-protect
+        (tr-test-in-minibuffer
+         (setq before (point))
+         (tr--preview-show (cons target 1))
+         (setq after (point)))
+      (kill-buffer target))
+    (should (= before after))))
+
+(ert-deftest tr-preview-eval-keeps-the-minibuffer-selected ()
+  "A follow that switches buffers must not take the minibuffer with it."
+  (let ((other (get-buffer-create " *tr-eval-target*"))
+        before
+        after)
+    (unwind-protect
+        (tr-test-in-minibuffer
+         (setq before (selected-window))
+         (tr--preview-eval
+          (list :label "x"
+                :form (list 'switch-to-buffer
+                            (list 'get-buffer-create " *tr-eval-target*"))))
+         (setq after (selected-window)))
+      (kill-buffer other))
+    (should (window-minibuffer-p before))
+    (should (eq before after))))
 
 (provide 'touring-tests)
 ;;; touring-tests.el ends here
