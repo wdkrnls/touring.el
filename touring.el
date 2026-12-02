@@ -52,6 +52,11 @@
 
 ;;;; State
 
+(defgroup tr nil
+  "Tour buffers, follows and demos."
+  :group 'convenience
+  :prefix "tr-")
+
 (defvar tr--tours (make-hash-table :test #'equal)
   "Registry of tours, keyed by name.")
 
@@ -99,6 +104,56 @@ registered tours are offered flat."
 Previews never run a stop's body; this only controls whether an unvisited
 file may be read in order to show its contents."
   :type 'boolean)
+
+;;;; Debugging
+
+(defvar tr-debug-log "/tmp/tr-preview.log"
+  "Where the preview instrumentation appends window state.")
+
+(defun tr-debug-log-state (label)
+  "Append one line describing the window state to `tr-debug-log'.
+Written with `write-region' rather than into a buffer, so it survives
+`C-g', a wedged minibuffer, and killing Emacs."
+  (write-region
+   (format "%s sel=%S mini=%S mb-sel=%S active=%S pt=%S\n  %S\n"
+           label
+           (selected-window)
+           (window-minibuffer-p (selected-window))
+           (minibuffer-selected-window)
+           (active-minibuffer-window)
+           (point)
+           (mapcar (lambda (w) (list (window-buffer w) (window-point w)))
+                   (window-list nil 'nomini)))
+   nil tr-debug-log t 'silent))
+
+;;;###autoload
+(defun tr-debug-instrument ()
+  "Log window state around every preview step, then clear the log.
+Evaluate this BEFORE opening the stop menu."
+  (interactive)
+  (when (file-exists-p tr-debug-log) (delete-file tr-debug-log))
+  (advice-add 'tr--preview-update :before
+              (lambda (&rest _) (tr-debug-log-state "update")))
+  (advice-add 'tr--preview-show :before
+              (lambda (&rest _) (tr-debug-log-state "show-before")))
+  (advice-add 'tr--preview-show :after
+              (lambda (&rest _) (tr-debug-log-state "show-after")))
+  (advice-add 'tr--preview-eval :before
+              (lambda (&rest _) (tr-debug-log-state "eval-before")))
+  (advice-add 'tr--preview-eval :after
+              (lambda (&rest _) (tr-debug-log-state "eval-after")))
+  (advice-add 'tr--preview-teardown :before
+              (lambda (&rest _) (tr-debug-log-state "teardown")))
+  (message "Logging preview window state to %s" tr-debug-log))
+
+;;;###autoload
+(defun tr-debug-uninstrument ()
+  "Remove the preview logging advice added by `tr-debug-instrument'."
+  (interactive)
+  (dolist (fn '(tr--preview-update tr--preview-show tr--preview-eval
+                tr--preview-teardown))
+    (advice-mapc (lambda (f _props) (advice-remove fn f)) fn))
+  (message "Preview logging removed"))
 
 ;;;; Data
 
@@ -325,39 +380,71 @@ minibuffer's, so the ordinary window is borrowed as intended."
 
 (defun tr--preview-show (target)
   "Display TARGET, a (BUFFER . POSITION) cons or a string, reusing a window.
-Does nothing when no window may be borrowed.  Never selects a window, so it
-is safe to call from the minibuffer."
+Does nothing when no window may be borrowed.  Never selects a window, and
+restores whatever was selected on the way out.
+
+That last part is not tidiness.  This runs from `post-command-hook' while the
+minibuffer is active, so the selected window is the minibuffer window and the
+candidates live in it.  Rearranging windows from there -- `set-window-buffer',
+`set-window-point', or anything a follow left behind -- can leave the
+minibuffer unselected, which strands point in the preview and makes the
+completion menu respond oddly or not at all."
   (when target
     (let ((win (tr--preview-window-get)))
       (when win
-        (let* ((string-target (not (consp target)))
-               (buf (if string-target
-                        (get-buffer-create " *tr-preview*")
-                      (car target))))
-          (when (buffer-live-p buf)
-            (when string-target
-              (with-current-buffer buf
-                (unless (derived-mode-p 'special-mode) (special-mode))
-                (let ((inhibit-read-only t))
-                  (erase-buffer)
-                  (insert target))))
-            (unless (eq (window-buffer win) buf)
-              (unless (assq win tr--preview-restore)
-                (push (cons win (window-buffer win)) tr--preview-restore))
-              (set-window-buffer win buf))
-            (set-window-point
-             win
-             (min (if string-target
-                      (with-current-buffer buf (point-min))
-                    (cdr target))
-                  (with-current-buffer buf (point-max))))))))))
+        (save-selected-window
+          (let* ((string-target (not (consp target)))
+                 (buf (if string-target
+                          (get-buffer-create " *tr-preview*")
+                        (car target))))
+            (when (buffer-live-p buf)
+              (when string-target
+                (with-current-buffer buf
+                  (unless (derived-mode-p 'special-mode) (special-mode))
+                  (let ((inhibit-read-only t))
+                    (erase-buffer)
+                    (insert target))))
+              (unless (eq (window-buffer win) buf)
+                (unless (assq win tr--preview-restore)
+                  (push (cons win (window-buffer win)) tr--preview-restore))
+                (set-window-buffer win buf))
+              (set-window-point
+               win
+               (min (if string-target
+                        (with-current-buffer buf (point-min))
+                      (cdr target))
+                    (with-current-buffer buf (point-max)))))))))))
+
+(defvar tr--preview-created nil
+  "Buffers created by stop previews during the current stop menu.
+A `:preview t' stop runs its body for real, so it can visit a file, open a
+man page or move an Info node.  Whatever it left behind that was not there
+before is recorded here, so `tr--preview-teardown' can remove it when the
+menu is finished instead of leaving a pile of buffers behind.")
 
 (defun tr--preview-teardown ()
-  "Put borrowed windows back the way they were."
+  "Put borrowed windows back and remove the buffers previews created.
+A preview that visited a file or opened a man page leaves a buffer behind;
+once the menu is finished, those are killed, so browsing a long menu does not
+accumulate them.  Buffers the user already had are never touched, and a
+buffer that is modified or holds a running process is spared, since killing
+it would prompt and a preview must never do that.
+
+Killing the buffer a preview was showing also puts that window back to
+whatever it displayed before, because `replace-buffer-in-windows' switches it
+to the previous buffer in the window's history -- so on an aborted menu the
+navigation usually undoes itself along with the buffer."
   (dolist (cell tr--preview-restore)
     (when (window-live-p (car cell))
       (set-window-buffer (car cell) (cdr cell))))
+  (let ((kill-buffer-query-functions nil))
+    (dolist (buf tr--preview-created)
+      (when (and (buffer-live-p buf)
+                 (not (buffer-modified-p buf))
+                 (not (get-buffer-process buf)))
+        (kill-buffer buf))))
   (setq tr--preview-restore nil
+        tr--preview-created nil
         tr--preview-window nil))
 
 (defun tr--preview-spec-target (spec)
@@ -374,19 +461,109 @@ is safe to call from the minibuffer."
         (cons buf (or pos 1))
       (format "%s -- not visited yet" what))))
 
+(defun tr--preview-pick-window (snapshot)
+  "Return the window a preview should show, given SNAPSHOT.
+SNAPSHOT is an alist of (WINDOW . BUFFER) taken before the body ran.  A
+window counts when it is new or now shows a different buffer.  The window
+selected before the minibuffer opened wins; failing that a lone changed
+window is taken, which is how `describe-symbol' and `man' put their page on
+screen.  Several changed windows are ambiguous and yield nil."
+  (let ((changed nil)
+        (selected (minibuffer-selected-window)))
+    (dolist (cell snapshot)
+      (let ((win (car cell)))
+        (when (and (window-live-p win)
+                   (not (eq (window-buffer win) (cdr cell))))
+          (push win changed))))
+    (dolist (win (window-list nil 'nomini))
+      (unless (assq win snapshot)
+        (push win changed)))
+    (cond ((null changed) nil)
+          ((memq selected changed) selected)
+          ((null (cdr changed)) (car changed))
+          (t nil))))
+
+(defun tr--preview-pick-buffer (snapshot)
+  "Return the buffer a preview should show, given SNAPSHOT.
+SNAPSHOT is an alist of (BUFFER . TICK) taken before the body ran.  A buffer
+counts when it is new or its text changed, which is what catches a follow
+that refills an existing *Help* buffer rather than creating one.  Among the
+candidates a buffer that is on screen wins, so an incidental write to
+*Messages* cannot compete with the page the follow just produced.  Nil when
+nothing changed, or when the choice would be a guess."
+  (let ((changed nil)
+        (shown nil))
+    (dolist (cell snapshot)
+      (let ((buf (car cell)))
+        (when (and (buffer-live-p buf)
+                   (/= (buffer-chars-modified-tick buf) (cdr cell)))
+          (push buf changed)
+          (when (get-buffer-window buf t) (push buf shown)))))
+    (dolist (buf (buffer-list))
+      (unless (assq buf snapshot)
+        (push buf changed)
+        (when (get-buffer-window buf t) (push buf shown))))
+    (cond ((null changed) nil)
+          ((and shown (null (cdr shown))) (car shown))
+          ((null (cdr changed)) (car changed))
+          (t nil))))
+
+(defvar tr--preview-evaluating nil
+  "Non-nil while a stop body is being evaluated for a preview.
+Guards against a follow that itself opens a minibuffer, which would
+otherwise re-enter the preview machinery while the first preview is still
+running.")
+
 (defun tr--preview-eval (stop)
   "Run STOP's body quietly and return a preview of where it landed, or nil.
-Errors are swallowed: a preview must never prompt, signal, or leave the
+Errors are swallowed: a preview must never prompt, signal or leave the
 minibuffer, so this bypasses `tr--run-stop' and its `:on-error' policy.
-Only stops whose author declared them safe (`:preview' of t) reach here."
-  (condition-case nil
-      (let ((value (eval (plist-get stop :form) t)))
+Only stops whose author declared them safe with `:preview' of t reach here.
+
+The body runs with `display-buffer' intercepted, so nothing on screen moves.
+That is not caution but the whole point: a follow that displays a buffer while
+a minibuffer is active has its display undone by the minibuffer's own window
+bookkeeping on the next command, and steals the selection on the way, which is
+what made live previews flash and then strand the menu.  Interception also
+answers the question the tick comparison was only guessing at, because the
+buffer the follow asked to display is the buffer to preview.
+
+Returns (BUFFER . POSITION) when the body handed back a live buffer or a
+marker, when it asked to display one, when a window changed anyway, or when
+exactly one buffer was created or refilled; nil when nothing observable
+happened, so the caller falls back to showing the form."
+  (unless tr--preview-evaluating
+    (let* ((buffers (mapcar (lambda (buf)
+                              (cons buf (buffer-chars-modified-tick buf)))
+                            (buffer-list)))
+           (windows (mapcar (lambda (win) (cons win (window-buffer win)))
+                            (window-list nil 'nomini)))
+           (parent (or (minibuffer-selected-window) (selected-window)))
+           (tr--preview-evaluating t)
+           captured
+           value)
+      (let ((stub (lambda (buffer &rest _)
+                    (setq captured (get-buffer buffer))
+                    nil)))
+        (advice-add 'display-buffer :override stub)
+        (unwind-protect
+            (with-selected-window parent
+              (condition-case nil
+                  (setq value (eval (plist-get stop :form) t))
+                (error nil)))
+          (advice-remove 'display-buffer stub)))
+      (dolist (buf (buffer-list))
+        (unless (or (assq buf buffers) (memq buf tr--preview-created))
+          (push buf tr--preview-created)))
+      (let ((win (tr--preview-pick-window windows))
+            (buf (tr--preview-pick-buffer buffers)))
         (cond ((buffer-live-p value) (cons value 1))
               ((and (markerp value) (marker-buffer value))
                (cons (marker-buffer value) (marker-position value)))
-              (t (let ((win (minibuffer-selected-window)))
-                   (and win (cons (window-buffer win) (window-point win)))))))
-    (error nil)))
+              ((buffer-live-p captured) (cons captured 1))
+              (win (cons (window-buffer win) (window-point win)))
+              (buf (cons buf 1))
+              (t nil))))))
 
 (defvar tr--preview-last nil
   "Candidate whose preview is currently shown, so it is not re-evaluated.")
@@ -426,7 +603,8 @@ Never signals, so `post-command-hook' cannot drop it."
 
 (defun tr--preview-setup ()
   "Arrange for live previews inside the minibuffer."
-  (setq tr--preview-last nil)
+  (setq tr--preview-last nil
+        tr--preview-created nil)
   (add-hook 'post-command-hook #'tr--preview-update 90 t)
   (tr--preview-update))
 
@@ -721,7 +899,7 @@ KW may hold `:on-error' and `:preview'."
   `(list :label ,label
          :form ',form
          :on-error ,(plist-get kw :on-error)
-         :preview ,(plist-get kw :preview)))
+         :preview  ,(plist-get kw :preview)))
 
 ;;;; Editing the registry
 
@@ -893,6 +1071,24 @@ prefix argument to suppress the menu."
   (tr-discontinue-tour)
   (let ((tr-begin-in-menu t))
     (tr-begin-tour name)))
+
+;;;###autoload
+(defun tr-switch-tour-dwim (&optional arg)
+  "Show the stop menu for the tour in progress, or pick a new one to start.
+
+With no prefix argument and a tour in progress, the stop menu for the
+innermost frame opens in place.  Nothing is restarted, so a sub-tour you have
+stepped into stays current, the originating tour keeps its position, and
+`tr-end-tour' still returns you to where the tour began.
+
+With a prefix argument, or when no tour is in progress, a tour is read with
+`tr-pick-tour' and started fresh, replacing anything that was running.  A
+cancelled picker changes nothing, including leaving a running tour alone."
+  (interactive "P")
+  (if (and (not arg) tr--stack)
+      (tr-pick-stop)
+    (let ((name (tr-pick-tour)))
+      (when name (tr-switch-tour name)))))
 
 (defun tr--buffer-label (spec)
   "Return a stop label for the buffer SPEC."
